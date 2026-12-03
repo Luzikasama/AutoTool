@@ -1,7 +1,9 @@
 """视觉模块：截图 + 模板匹配（OpenCV + mss）。"""
 import base64
 import json
+import math
 import sys
+import threading
 import uuid
 from pathlib import Path
 
@@ -75,9 +77,26 @@ def grab_frame(region: dict | None = None) -> np.ndarray:
                 "height": int(region["height"]),
             }
         else:
-            mon = sct.monitors[1]  # 主显示器
+            mon = sct.primary_monitor
         raw = sct.grab(mon)
         return cv2.cvtColor(np.array(raw), cv2.COLOR_BGRA2BGR)
+
+
+def capture_for_flow(scope: str, hwnd: int | None):
+    """编辑器节点测试与引擎执行共用取图、坐标原点和诊断元数据。"""
+    import window
+
+    if scope == 'window' or (scope == 'auto' and hwnd):
+        if not hwnd or not window.user32.IsWindow(hwnd):
+            raise ValueError('没有可用的绑定窗口，请重新绑定')
+        if window.is_minimized(hwnd) or not window.user32.IsWindowVisible(hwnd):
+            raise ValueError('绑定窗口不可见或已最小化，请先还原窗口')
+        rect = window.get_window_rect(hwnd)
+        if rect['width'] <= 0 or rect['height'] <= 0:
+            raise ValueError('绑定窗口尺寸无效')
+        return (grab_frame(rect), rect['left'], rect['top'],
+                {'source': 'window', 'capture': 'desktop_crop', 'dpi': window.capture_dpi(hwnd)})
+    return grab_frame(), 0, 0, {'source': 'screen', 'capture': 'primary_screen', 'dpi': window.capture_dpi()}
 
 
 def frame_to_jpeg(frame_bgr: np.ndarray, quality: int = 80) -> bytes:
@@ -219,53 +238,82 @@ def match_template(frame_bgr: np.ndarray, template_bgr: np.ndarray, threshold: f
     return (max_val >= threshold, x, y, float(max_val))
 
 
-def match_template_auto(frame_bgr: np.ndarray, template_bgr: np.ndarray, meta: dict | None,
-                        threshold: float = 0.85):
-    """分辨率自适应匹配：模板捕获时的参考画面尺寸（meta.frame_w/h）与当前画面
-    不一致时（换了显示器分辨率 / DPI 缩放变化 / 窗口尺寸变化），先把模板按相同
-    比例缩放再匹配；缩放后得分不理想时回退原始尺寸取高分者。
+def _positive_number(value):
+    try:
+        number = float(value)
+        return number if math.isfinite(number) and number > 0 else None
+    except (TypeError, ValueError, OverflowError):
+        return None
 
-    返回 (found, x, y, score, scale_used)，坐标为当前截图内中心点。
-    """
-    cur_h, cur_w = frame_bgr.shape[:2]
-    ref_w = ref_h = 0
-    if isinstance(meta, dict):
-        try:
-            ref_w = int(meta.get("frame_w") or 0)
-            ref_h = int(meta.get("frame_h") or 0)
-        except Exception:
-            ref_w = ref_h = 0
-    if ref_w > 0 and ref_h > 0 and (ref_w != cur_w or ref_h != cur_h):
-        sx, sy = cur_w / ref_w, cur_h / ref_h
-        # 仅在横纵比基本一致且缩放幅度合理时缩放，防止窗口被拖大/拖小后误缩放
-        if 0.3 <= sx <= 3.0 and abs(sx / sy - 1) < 0.15:
-            tw = max(4, int(round(template_bgr.shape[1] * sx)))
-            th = max(4, int(round(template_bgr.shape[0] * sy)))
-            if tw <= cur_w and th <= cur_h:
-                interp = cv2.INTER_AREA if sx < 1 else cv2.INTER_CUBIC
-                scaled = cv2.resize(template_bgr, (tw, th), interpolation=interp)
-                found, x, y, score = match_template(frame_bgr, scaled, threshold)
-                if found or score >= threshold - 0.05:
-                    return found, x, y, score, sx
-                # 缩放匹配没把握，回退原始尺寸再试一次，取高分者
-                f0, x0, y0, s0 = match_template(frame_bgr, template_bgr, threshold)
-                if s0 > score:
-                    return f0, x0, y0, s0, 1.0
-                return found, x, y, score, sx
-    found, x, y, score = match_template(frame_bgr, template_bgr, threshold)
-    return found, x, y, score, 1.0
+
+def _scaled_size(template, scale):
+    h, w = template.shape[:2]
+    return max(1, round(w * scale)), max(1, round(h * scale))
+
+
+def match_template_auto(frame_bgr: np.ndarray, template_bgr: np.ndarray, meta: dict | None,
+                        threshold: float = 0.85, capture: dict | None = None):
+    """同一帧比较原尺寸和有限个等比尺寸，返回最可信的候选。"""
+    meta, capture = meta or {}, capture or {}
+    h, w = frame_bgr.shape[:2]
+    ref_w, ref_h = (_positive_number(meta.get(key)) for key in ('frame_w', 'frame_h'))
+    ref_dpi, dpi = _positive_number(meta.get('dpi')), _positive_number(capture.get('dpi'))
+    candidates = [1.0]
+    if ref_dpi and dpi:
+        candidates.append(dpi / ref_dpi)
+    # 窗口与显示器的总尺寸不能互相作为模板缩放依据。
+    if ref_w and ref_h and (not capture.get('source') or not meta.get('source') or meta['source'] == capture['source']):
+        candidates.extend((w / ref_w, h / ref_h))
+    if not (ref_dpi and dpi):
+        # 旧模板没有 DPI 元数据，补常见的 100% / 125% / 150% 比例。
+        candidates.extend((0.8, 1.25, 2 / 3, 1.5))
+
+    frame_g = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+    template_g = cv2.cvtColor(template_bgr, cv2.COLOR_BGR2GRAY)
+    seen = set()
+    best = (0, 0, -1.0, 1.0)
+    for scale in candidates:
+        if not 0.3 <= scale <= 3.0:
+            continue
+        tw, th = size = _scaled_size(template_g, scale)
+        if size in seen or tw > w or th > h or tw < 2 or th < 2:
+            continue
+        seen.add(size)
+        scaled = template_g if template_g.shape == (th, tw) else cv2.resize(
+            template_g, size, interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC)
+        # 常量模板无法用相关系数比较（OpenCV 会把每一个位置都标为 1）。
+        uniform = int(scaled.max()) == int(scaled.min())
+        scores = cv2.matchTemplate(frame_g, scaled, cv2.TM_SQDIFF if uniform else cv2.TM_CCOEFF_NORMED)
+        lo, hi, loc_lo, loc_hi = cv2.minMaxLoc(scores)
+        score, loc = (max(0.0, 1 - math.sqrt(max(0, lo) / (tw * th)) / 255), loc_lo) if uniform else (hi, loc_hi)
+        if score > best[2]:
+            best = (loc[0] + tw // 2, loc[1] + th // 2, score, scale)
+        if score >= 1.0:
+            break
+    x, y, score, scale = best
+    return bool(seen) and score >= threshold, x, y, max(0.0, score), scale
+
+
+def match_details(frame, template, meta, capture, threshold, score, scale, scope, offset):
+    return {
+        **capture, 'scope': scope, 'frame': [frame.shape[1], frame.shape[0]],
+        'offset': list(offset), 'template_size': [template.shape[1], template.shape[0]],
+        'reference_frame': [_positive_number((meta or {}).get(key)) for key in ('frame_w', 'frame_h')],
+        'reference_dpi': _positive_number((meta or {}).get('dpi')), 'threshold': threshold,
+        'score': round(score, 4), 'scale': round(scale, 4),
+    }
 
 
 def primary_monitor_size() -> tuple[int, int]:
     """主显示器物理像素尺寸（进程已设 DPI 感知，与截图/点击同一坐标系）。"""
     with mss.mss() as sct:
-        mon = sct.monitors[1]
+        mon = sct.primary_monitor
         return int(mon["width"]), int(mon["height"])
 
 
-def annotate_match(frame_bgr: np.ndarray, template_bgr: np.ndarray, x: int, y: int) -> np.ndarray:
+def annotate_match(frame_bgr: np.ndarray, template_bgr: np.ndarray, x: int, y: int, scale: float = 1.0) -> np.ndarray:
     """在截图副本上画出匹配框（返回 BGR）。"""
-    th, tw = template_bgr.shape[:2]
+    tw, th = _scaled_size(template_bgr, scale)
     vis = frame_bgr.copy()
     cv2.rectangle(vis, (x - tw // 2, y - th // 2), (x + tw // 2, y + th // 2), (0, 0, 255), 2)
     return vis
@@ -276,6 +324,11 @@ def annotate_match(frame_bgr: np.ndarray, template_bgr: np.ndarray, x: int, y: i
 # ---------------------------------------------------------------------------
 _ocr_engine = None
 _ocr_failed = ''
+_ocr_lock = threading.Lock()
+
+
+class OcrUnavailableError(RuntimeError):
+    pass
 
 
 def _get_ocr():
@@ -286,18 +339,29 @@ def _get_ocr():
     加载失败只记一次原因，后续直接抛同样的错误，避免每次轮询都重试一遍。
     """
     global _ocr_engine, _ocr_failed
-    if _ocr_engine is not None:
-        return _ocr_engine
-    if _ocr_failed:
-        raise RuntimeError(_ocr_failed)
-    try:
-        from rapidocr_onnxruntime import RapidOCR
+    with _ocr_lock:
+        if _ocr_failed:
+            raise OcrUnavailableError(_ocr_failed)
+        if _ocr_engine is None:
+            try:
+                from rapidocr_onnxruntime import RapidOCR
 
-        _ocr_engine = RapidOCR()
+                _ocr_engine = RapidOCR()
+            except Exception as e:
+                remedy = ('请重新安装完整的 AutoTool 安装包。' if getattr(sys, 'frozen', False)
+                          else '请检查 RapidOCR 的依赖与模型文件。')
+                _ocr_failed = f'OCR 引擎不可用（{e}）。{remedy}'
+                raise OcrUnavailableError(_ocr_failed) from e
         return _ocr_engine
-    except Exception as e:  # pragma: no cover - 依赖缺失/模型缺失时的分支
-        _ocr_failed = f'OCR 引擎不可用（{e}）。请确认已安装 rapidocr_onnxruntime 且模型文件完整。'
-        raise RuntimeError(_ocr_failed)
+
+
+def self_test_ocr() -> str:
+    frame = np.full((130, 480, 3), 255, np.uint8)
+    cv2.putText(frame, 'AUTOTOOL', (15, 85), cv2.FONT_HERSHEY_SIMPLEX, 1.6, (0, 0, 0), 3, cv2.LINE_AA)
+    text = ' '.join(item['text'] for item in ocr_frame(frame))
+    if 'AUTOTOOL' not in ''.join(text.upper().split()):
+        raise RuntimeError(f'OCR 自检没有得到预期文字：{text!r}')
+    return text
 
 
 def ocr_frame(frame_bgr: np.ndarray) -> list[dict]:

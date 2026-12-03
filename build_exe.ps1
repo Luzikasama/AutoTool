@@ -92,6 +92,7 @@ try {
         # 文件夹形态没有解压这一步，从根上消除这类故障，启动也更快。
         "--add-data", "$dist;frontend_dist",
         "--add-data", "$(Join-Path $root 'assets');assets",
+        "--additional-hooks-dir", "$(Join-Path $root 'engine\pyinstaller_hooks')",
         "--hidden-import", "uvicorn.logging",
         "--hidden-import", "uvicorn.loops.auto",
         "--hidden-import", "uvicorn.protocols.http.auto",

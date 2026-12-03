@@ -3,6 +3,8 @@ import ctypes
 from ctypes import wintypes
 from functools import lru_cache
 
+import inputtrace
+
 
 @lru_cache(maxsize=1)
 def _api():
@@ -54,7 +56,9 @@ def prepare(hwnd, x, y, button='left', double=False, buttons=None):
     down_message, up_message, double_message, mask = messages[button]
 
     def post(message, keys, position=None):
+        action = 'up' if message == up_message else 'down'
         if not api.IsWindow(target) or (target != root and not api.IsChild(root, target)):
+            inputtrace.emit('post_click', action=action, key=button, window=root, recipient=target, result='target_lost')
             if message == up_message:
                 return
             raise RuntimeError('后台点击目标窗口已失效')
@@ -64,9 +68,11 @@ def prepare(hwnd, x, y, button='left', double=False, buttons=None):
         packed = (local.x & 0xffff) | ((local.y & 0xffff) << 16)
         if not api.PostMessageW(target, message, keys, packed):
             error = ctypes.get_last_error()
+            inputtrace.emit('post_click', action=action, key=button, window=root, recipient=target, result='rejected', win_error=error)
             if error == 5:
                 raise PermissionError('后台点击被权限限制阻止，请确保 AutoTool 与目标程序权限一致')
             raise OSError(error, '后台点击消息投递失败')
+        inputtrace.emit('post_click', action=action, key=button, window=root, recipient=target, result='queued')
 
     pressed = False
     def down():

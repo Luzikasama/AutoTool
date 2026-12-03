@@ -30,14 +30,22 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from typing import Literal
 
 import appconfig
+import ai_api
+from appversion import VERSION
+import desktoplife
 import hotkey
+import inputctl
 import overlay
+import runreports
 import vision
 from executor import Executor, validate_flow
 from scriptgraph import validate_scripts
@@ -46,12 +54,12 @@ from picker import CoordinatePicker
 from recorder import Recorder
 from window import (
     capture_window,
+    capture_dpi,
     find_webui_window,
     find_window_of_pid,
     focus_window,
     is_minimized,
     list_windows,
-    window_rect_with_offset,
 )
 from ws_manager import manager
 
@@ -88,6 +96,7 @@ class MatchRequest(BaseModel):
     template: str
     threshold: float = 0.85
     window: int | None = None
+    scope: Literal['auto', 'window', 'screen'] = 'auto'
 
 
 class ClickRequest(BaseModel):
@@ -110,6 +119,12 @@ class TextRequest(BaseModel):
 
 class RunRequest(BaseModel):
     flow: dict
+    request_id: str | None = None
+
+
+class DeclinedRunRequest(BaseModel):
+    request_id: str
+    reason: str
 
 
 class HotkeyRequest(BaseModel):
@@ -126,6 +141,11 @@ class OverlayRequest(BaseModel):
 
 class InputSettingsRequest(BaseModel):
     background_click: bool
+
+
+class DiagnosticSettingsRequest(BaseModel):
+    close_action: Literal['tray', 'exit'] | None = None
+    capture_failure_frames: bool | None = None
 
 
 executor = Executor(manager.broadcast)
@@ -158,6 +178,13 @@ _ever_connected = False
 _close_task: "asyncio.Task | None" = None
 # 由 __main__ 注入：拿到 uvicorn Server 才能请求优雅退出（走完 lifespan 清理钩子）
 _server = None
+_shutting_down = False
+_pending_start: tuple[str, asyncio.Future[str]] | None = None
+
+
+def _require_available() -> None:
+    if _shutting_down:
+        raise HTTPException(503, 'AutoTool 正在退出')
 
 
 def _overlay_closed() -> None:
@@ -237,57 +264,61 @@ async def _await_stop(timeout: float = 2.0) -> None:
 
 
 async def _toggle_run(source: str = "快捷键") -> None:
-    """启停流程：全局快捷键、悬浮框按钮与界面按钮共用这一条链路。
-
-    关键设计：**「停止」一律在引擎侧直接执行，绝不委托给前端**。
-    旧实现无论启停都只广播一个 hotkey、由前端按自己的 store.running 决定方向，
-    一旦两边状态有偏差（流程异常结束、前端还没轮询到），
-    「停止」就会变成"再启动一次"或被 409 挡掉——表现正是"反复点停止没反应"。
-
-    启动优先让前端发起 /run（要用画布上最新的流程），但**不再盲目依赖它**：
-    v0.8.1 起会等一小会儿看流程是否真的起来了，没起来就用引擎侧缓存的流程兜底。
-    缓存流程由前端每秒 `/flow/load` 同步，永远是最新的；这条兜底正是为了
-    「页面被系统挂起/丢弃时悬浮框启动按钮失灵」（实测踩到：连点 14 次毫无反应）。
-
-    source 只用于日志：出问题时能一眼看出这次动作是快捷键还是悬浮框发起的。
-    """
+    """停止由引擎直接处理。启动优先使用活动编辑器的流程，超时才使用缓存。"""
+    global _pending_start
+    if _shutting_down:
+        return
     if executor.reconcile():
         await executor.log("warn", f"{source}：停止脚本")
         executor.stop()
         await _await_stop()
         executor.reconcile()
         await _sync_run_state()
-    else:
+        return
+    if _pending_start is not None:
+        return
+
+    request_id = secrets.token_hex(12)
+    answer = asyncio.get_running_loop().create_future()
+    _pending_start = (request_id, answer)
+    generation = executor.run_generation
+    try:
         await executor.log("info", f"{source}：启动脚本")
-        started = False
-        generation = executor.run_generation
-        if manager.connections:
-            await manager.broadcast({"type": "run_request", "ts": time.time()})
-            # 最多等 1.2 秒：页面活着的话 /run 早就到了
-            for _ in range(6):
-                await asyncio.sleep(0.2)
-                if executor.running or executor.run_generation != generation:
-                    started = True
-                    break
-            if not started:
-                msg = (f"{source}：编辑器页面没有响应启动请求（可能被系统挂起/丢弃），"
-                       "已改用引擎侧缓存的流程启动")
-                enginelog.warn(msg)
-                await executor.log("warn", msg)
-        if not started:
-            flow = executor.current_flow
-            if not isinstance(flow, dict):
-                await executor.log("warn", "还没有可运行的流程，请先在编辑器中加载或创建脚本")
-                return
+        had_editor = bool(manager.connections)
+        if had_editor:
+            await manager.broadcast({"type": "run_request", "request_id": request_id, "ts": time.time()})
             try:
-                await run(RunRequest(flow=flow))
-            except HTTPException as e:
-                if e.status_code != 409:
-                    await executor.log("error", f"缓存流程启动失败: {e.detail}")
+                reason = await asyncio.wait_for(answer, timeout=1.2)
+            except TimeoutError:
+                pass
+            else:
+                if reason:
+                    await executor.log("warn", f"{source}：{reason}")
+                return
+        if executor.running or executor.run_generation != generation:
+            return
+
+        flow = executor.current_flow or {}
+        if reason := flow.get('run_block_reason'):
+            await executor.log("warn", f"{source}：{reason}")
+            return
+        if not flow.get('nodes'):
+            await executor.log("warn", "还没有可运行的流程，请先在编辑器中加载或创建脚本")
+            return
+        try:
+            await run(RunRequest(flow=flow))
+        except HTTPException as e:
+            if e.status_code != 409:
+                await executor.log("error", f"缓存流程启动失败：{e.detail}")
+        else:
+            if had_editor:
+                await executor.log("info", f"{source}：编辑器未及时响应，已用缓存脚本启动")
+    finally:
+        _pending_start = None
 
 
 def _toggle_record() -> None:
-    if recorder is not None:
+    if recorder is not None and not _shutting_down:
         recorder.toggle()
 
 
@@ -360,7 +391,7 @@ async def _focus_ui() -> None:
       「类名/进程像浏览器」并排除 explorer.exe 与自身进程。
     """
     if _desktop_mode():
-        target = await asyncio.to_thread(find_window_of_pid, os.getppid(), _WEBUI_TITLE_HINT)
+        target = await asyncio.to_thread(find_window_of_pid, os.getppid(), _WEBUI_TITLE_HINT, True)
         if not target:
             await manager.broadcast(
                 {
@@ -372,7 +403,7 @@ async def _focus_ui() -> None:
                 }
             )
             return
-        ok = await asyncio.to_thread(focus_window, target["hwnd"])
+        ok = await asyncio.to_thread(focus_window, target["hwnd"], True)
         if not ok:
             await manager.broadcast(
                 {
@@ -514,8 +545,19 @@ def _setup_hotkey() -> None:
     recorder = Recorder(_record_state, _on_recorded, hotkey=hotkey_manager.keys_of("record"))
 
 
+def _desktop_exit() -> None:
+    global _shutting_down
+    _shutting_down = True
+    enginelog.log_exit('桌面程序已断开控制管道')
+    executor.stop()
+    _request_shutdown()
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    global _shutting_down
+    _shutting_down = False
+    desktoplife.watch_parent(asyncio.get_running_loop(), lambda: _spawn(stop()), _desktop_exit)
     vision.ensure_template_dir()
     _setup_hotkey()
     # 悬浮框：按上次的开关状态启动（不可用时内部自动降级，不影响其它功能）
@@ -528,24 +570,43 @@ async def lifespan(_: FastAPI):
         st.get("enabled"), st.get("available"),
         f" 错误={st.get('error')}" if st.get("error") else "",
     )
-    yield
-    # 走到这里说明是「优雅退出」；把清理过程记下来，便于区分正常退出与异常终止
-    enginelog.info("开始清理：停悬浮框 / 停流程 / 注销钩子")
-    watchdog.cancel()
-    overlay.stop()
-    executor.stop()
-    await _await_stop()
-    if hotkey_manager:
-        hotkey_manager.stop()
-    if picker:
-        picker.stop()
-    if recorder:
-        recorder.stop_all()
-    await manager.aclose()
-    enginelog.info("清理完成，引擎退出")
+    try:
+        async with _mcp_server.session_manager.run():
+            try:
+                yield
+            finally:
+                await ai_api.jobs.shutdown()
+    finally:
+        _shutting_down = True
+        watchdog.cancel()
+        executor.stop()
+        enginelog.info('开始清理：停止流程和录制、释放键鼠、关闭悬浮框')
+        if hotkey_manager:
+            hotkey_manager.stop()
+        if picker:
+            picker.stop()
+        if recorder:
+            recorder.stop_all()
+        await _await_stop(timeout=3)
+        try:
+            await asyncio.to_thread(inputctl.release_all)
+        except Exception as e:
+            enginelog.error('退出时释放键鼠失败：%s', e)
+        overlay.stop()
+        await manager.aclose()
+        enginelog.info('清理完成，引擎退出')
 
 
-app = FastAPI(title="AutoTool Engine", version="0.3.2", lifespan=lifespan)
+app = FastAPI(title="AutoTool Engine", version=VERSION, lifespan=lifespan)
+app.include_router(ai_api.router)
+_mcp_server = ai_api.mount_mcp(app)
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_error(request, exc):
+    if request.url.path.startswith('/ai/'):
+        return JSONResponse({'detail':'AI 请求参数格式、长度或录制内容不符合要求'}, status_code=422)
+    return await request_validation_exception_handler(request, exc)
 
 # ---- 本地访问控制（安全）----
 # 引擎监听 127.0.0.1，但浏览器里任何网页都能向它发请求（CSRF/DNS rebinding），
@@ -620,6 +681,19 @@ async def _guard(request: Request, call_next):
             return JSONResponse({"detail": "请求体过大"}, status_code=413)
     except ValueError:
         pass
+    if request.url.path.startswith('/ai/'):
+        allowed = {'http://127.0.0.1:8765', 'http://localhost:8765'}
+        if _DEV_MODE:
+            allowed.update(('http://localhost:1420', 'http://127.0.0.1:1420'))
+        if (origin := request.headers.get('origin')) and origin not in allowed:
+            return JSONResponse({'detail':'Forbidden origin'}, status_code=403)
+        if not _DEV_MODE and request.headers.get('authorization') != f'Bearer {_ENGINE_TOKEN}':
+            return JSONResponse({'detail':'Unauthorized'}, status_code=401)
+        if _shutting_down:
+            return JSONResponse({'detail':'AutoTool 正在退出'}, status_code=503)
+        if request.method == 'POST' and not request.headers.get('content-type','').startswith('application/json'):
+            return JSONResponse({'detail':'Content-Type must be application/json'}, status_code=415)
+        return await call_next(request)
     if not _DEV_MODE:
         path = request.url.path
         if any(path == p or path.startswith(p + "/") for p in _PROTECTED_PREFIXES):
@@ -648,11 +722,12 @@ _run_lock = asyncio.Lock()
 async def health():
     # desktop 供前端判断当前形态：桌面版不发「页面告别」、界面文案也按原生窗口说
     return {
-        "status": "ok",
+        "status": "stopping" if _shutting_down else "ok",
         "engine": "autotool",
         # 直接取 FastAPI 的 app.version，避免和上面 title 那行的版本号各写一遍、升版时漏改
         "version": app.version,
         "desktop": _desktop_mode(),
+        "instance": os.environ.get('AUTOTOOL_SHELL_SESSION') if _desktop_mode() else None,
     }
 
 
@@ -683,6 +758,7 @@ async def screenshot(window: int | None = None):
         "image": vision.frame_to_data_url(frame),
         "width": frame.shape[1],
         "height": frame.shape[0],
+        "dpi": capture_dpi(window),
     }
 
 
@@ -738,31 +814,27 @@ async def match(req: MatchRequest):
     except (FileNotFoundError, ValueError) as e:
         raise HTTPException(404, str(e))
     meta = vision.load_template_meta(req.template)
-    offset_x = offset_y = 0
     try:
-        if req.window:
-            rect = window_rect_with_offset(req.window)
-            offset_x, offset_y = rect["offset_x"], rect["offset_y"]
-            # 用户主动点击的“测试匹配”：允许把最小化的窗口恢复出来（但不激活到前台）
-            await _restore_audit(req.window, "测试匹配")
-            frame = await asyncio.to_thread(capture_window, req.window, True)
-        else:
-            frame = await asyncio.to_thread(vision.grab_frame)
-    except ValueError as e:
+        frame, ox, oy, capture = await asyncio.to_thread(vision.capture_for_flow, req.scope, req.window)
+    except (ValueError, OSError) as e:
         raise HTTPException(400, str(e))
     # 分辨率自适应匹配：模板捕获分辨率与当前不同则自动缩放模板
     found, x, y, score, scale = await asyncio.to_thread(
-        vision.match_template_auto, frame, template, meta, req.threshold
+        vision.match_template_auto, frame, template, meta, req.threshold, capture
     )
-    result = {"found": found, "x": x + offset_x, "y": y + offset_y, "score": score, "scale": scale}
-    if found:
-        result["annotated"] = vision.frame_to_data_url(vision.annotate_match(frame, template, x, y))
-    return result
+    def preview():
+        annotated = vision.annotate_match(frame, template, x, y, scale) if found else frame
+        return vision.frame_to_data_url(annotated)
+
+    return {"found": found, "x": x + ox, "y": y + oy, "score": score, "scale": scale,
+            'details': vision.match_details(frame, template, meta, capture, req.threshold, score, scale, req.scope, (ox, oy)),
+            'annotated': await asyncio.to_thread(preview)}
 
 
 async def _manual_input(operation, *args):
     # 与启动共用准入锁；调试输入在工作线程执行，不占住 ASGI 事件循环。
     async with _run_lock:
+        _require_available()
         if executor.reconcile():
             raise HTTPException(409, "流程正在运行，请先停止再测试输入")
         task = asyncio.create_task(asyncio.to_thread(operation, *args))
@@ -822,7 +894,12 @@ def _check_flow_or_400(flow: dict) -> None:
 @app.post("/flow/load")
 async def load_flow(req: RunRequest):
     """仅加载流程（不执行），供快捷键启停使用。"""
-    _check_flow_or_400(req.flow)
+    try:
+        _check_flow_or_400(req.flow)
+    except HTTPException:
+        # 当前流程无效时，清掉上一个标签留下的可运行缓存。
+        executor.current_flow = None
+        raise
     repeat_result = _sync_repeat(req.flow)
     executor.current_flow = req.flow
     return {"ok": True, **repeat_result}
@@ -830,19 +907,35 @@ async def load_flow(req: RunRequest):
 
 @app.post("/run")
 async def run(req: RunRequest):
-    _check_flow_or_400(req.flow)
     # 加锁保证「检查-启动」原子性，防止并发 /run 双双通过检查
     async with _run_lock:
-        if executor.running:
+        pending = _pending_start
+        # 超时后由引擎接管。即使缓存流程已经完成，迟到的页面响应也不能再启动。
+        if req.request_id is not None and (not pending or pending[0] != req.request_id or pending[1].done()):
+            return {"ok": False}
+        _check_flow_or_400(req.flow)
+        _require_available()
+        if executor.running or (executor.task is not None and not executor.task.done()):
             raise HTTPException(409, "已有流程在运行")
         # 先置 running 再派生任务：/run/state 在任务起跑前就能反映真实状态，
         # 避免前端轮询在「POST 已返回、任务未起跑」的缝隙里读到假 idle 造成按钮闪烁
         executor.prepare_run()
         repeat_result = _sync_repeat(req.flow)
+        executor.current_flow = req.flow
         executor.task = _spawn(executor.run(req.flow, prepared=True))
+        if pending and not pending[1].done():
+            pending[1].set_result('')
     # 立即把状态推给悬浮框：不等 executor.run() 被调度到，悬浮框按钮马上变「停止」
     await _sync_run_state()
     return {"ok": True, **repeat_result}
+
+
+@app.post("/run/decline")
+async def decline_run(req: DeclinedRunRequest):
+    pending = _pending_start
+    if pending and pending[0] == req.request_id and not pending[1].done():
+        pending[1].set_result(req.reason.strip()[:600] or '当前流程无法启动，请检查编辑器')
+    return {"ok": True}
 
 
 @app.post("/run/stop")
@@ -904,6 +997,25 @@ async def get_hotkey():
     return {"hotkey": hotkey_manager.get() if hotkey_manager else ["alt", "f1"]}
 
 
+@app.get('/run/history')
+async def run_history():
+    active_id = executor.report.run_id if executor.report else ''
+    return {'runs': await asyncio.to_thread(runreports.list_runs, active_id)}
+
+
+@app.get('/run/history/{run_id}/export')
+async def run_diagnostic_export(run_id: str, include_frames: bool = False):
+    active_id = executor.report.run_id if executor.report else ''
+    try:
+        data = await asyncio.to_thread(runreports.export, run_id, include_frames, active_id)
+    except (FileNotFoundError, ValueError):
+        raise HTTPException(404, '找不到这次运行的记录')
+    return Response(data, media_type='application/zip', headers={
+        'Content-Disposition': f'attachment; filename="AutoTool-{run_id[:8]}.zip"',
+        'Cache-Control': 'no-store',
+    })
+
+
 @app.post("/config/hotkey")
 async def set_hotkey(req: HotkeyRequest):
     if hotkey_manager:
@@ -961,6 +1073,19 @@ async def set_input_settings(req: InputSettingsRequest):
     return {'background_click': req.background_click}
 
 
+@app.get('/config/diagnostics')
+async def get_diagnostics_settings():
+    config = appconfig.load()
+    return {'close_action': 'exit' if config.get('close_action') == 'exit' else 'tray',
+            'capture_failure_frames': config.get('capture_failure_frames') is True}
+
+
+@app.post('/config/diagnostics')
+async def set_diagnostics_settings(req: DiagnosticSettingsRequest):
+    appconfig.update(**req.model_dump(exclude_none=True))
+    return await get_diagnostics_settings()
+
+
 @app.get("/overlay/state")
 async def get_overlay():
     """悬浮框状态：开关、是否可用、当前循环/总循环与正在执行的步骤。"""
@@ -981,6 +1106,7 @@ async def set_overlay(req: OverlayRequest):
 
 @app.post("/pick/start")
 async def pick_start():
+    _require_available()
     if picker:
         picker.enable()
     return {"ok": True}
@@ -995,6 +1121,7 @@ async def pick_cancel():
 
 @app.post("/record/start")
 async def record_start():
+    _require_available()
     if recorder:
         recorder.start()
     return {"ok": True, "recording": bool(recorder and recorder.recording)}
@@ -1257,7 +1384,7 @@ if (_frontend_dir / "index.html").is_file():
 def _fatal_dialog(title: str, text: str) -> None:
     """无控制台打包后，启动期致命错误必须用弹窗告知，否则用户只会看到"双击了没反应"。"""
     try:
-        ctypes.windll.user32.MessageBoxW(None, text, title, 0x10)  # MB_ICONERROR
+        _ctypes.windll.user32.MessageBoxW(None, text, title, 0x10)  # MB_ICONERROR
     except Exception:
         pass
 
@@ -1267,6 +1394,16 @@ if __name__ == "__main__":
     import uvicorn
     from ctypes import wintypes
 
+    if len(sys.argv) == 3 and sys.argv[1] == '--self-test-ocr':
+        report = Path(sys.argv[2])
+        try:
+            result = vision.self_test_ocr()
+            report.write_text(f'OK {VERSION}: {result}\n', encoding='utf-8')
+        except Exception as exc:
+            report.write_text(f'FAIL {VERSION}: {exc}\n', encoding='utf-8')
+            raise SystemExit(1)
+        raise SystemExit(0)
+
     # 单实例保护：多开会创建多个键盘钩子互相干扰，导致快捷键/录制异常
     _kernel32 = ctypes.windll.kernel32
     _kernel32.CreateMutexW.restype = wintypes.HANDLE
@@ -1275,9 +1412,10 @@ if __name__ == "__main__":
     if _kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
         enginelog.warn("检测到已有实例在运行，本次启动退出")
         print("[AutoTool] 检测到程序已在运行，本次启动退出（避免多开导致快捷键冲突）。", flush=True)
-        threading.Thread(target=lambda: webbrowser.open(_ENTRY_URL), daemon=True).start()
-        time.sleep(0.5)
-        sys.exit(0)
+        if not _desktop_mode():
+            threading.Thread(target=lambda: webbrowser.open(_ENTRY_URL), daemon=True).start()
+            time.sleep(0.5)
+        sys.exit(1 if _desktop_mode() else 0)
 
     def _open_browser() -> None:
         time.sleep(1.5)
@@ -1303,7 +1441,7 @@ if __name__ == "__main__":
     # access_log 关掉：前端每秒两个轮询请求，开着会以每秒两行把日志的轮转窗口冲掉，
     # 反而看不到关键事件；WS 连接/断开与退出原因都另行显式记录。
     _server = uvicorn.Server(
-        uvicorn.Config(app, host="127.0.0.1", port=8765, access_log=False)
+        uvicorn.Config(app, host="127.0.0.1", port=8765, access_log=False, timeout_graceful_shutdown=3)
     )
     def _report_start_failure(detail: str) -> None:
         """启动阶段失败时，把「人话」同时写日志、打印、弹框，然后退出。
@@ -1321,7 +1459,8 @@ if __name__ == "__main__":
         )
         enginelog.error("%s", msg)
         print(f"[AutoTool] {msg}", flush=True)
-        _fatal_dialog("AutoTool 启动失败", msg)
+        if not _desktop_mode():
+            _fatal_dialog("AutoTool 启动失败", msg)
         sys.exit(1)
 
     try:

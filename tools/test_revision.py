@@ -2,6 +2,7 @@
 import asyncio
 import ast
 import json
+import secrets
 import threading
 import time
 import unittest
@@ -288,21 +289,31 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         # 直接编译 main 中的真实控制函数，避免导入入口时启动真实钩子、日志和令牌读写。
         source = Path(executor.__file__).with_name('main.py').read_text(encoding='utf-8-sig')
         tree = ast.parse(source)
-        names = {'_toggle_run', 'run', '_manual_input', '_await_stop'}
-        functions = [node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name in names]
+        names = {'_toggle_run', 'run', 'load_flow', 'decline_run', '_manual_input', '_await_stop', '_require_available'}
+        functions = [node for node in tree.body if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef)) and node.name in names]
         for node in functions:
             node.decorator_list = []
         self.lock = asyncio.Lock()
         self.ns = {
-            'asyncio': asyncio, 'executor': self.ex,
-            'manager': SimpleNamespace(connections=set()),
-            'enginelog': SimpleNamespace(warn=lambda *_: None),
-            'RunRequest': SimpleNamespace, 'HTTPException': HTTPException,
+            'asyncio': asyncio, 'secrets': secrets, 'time': time, 'executor': self.ex,
+            'manager': SimpleNamespace(connections=set(), broadcast=broadcast),
+            'RunRequest': lambda flow, request_id=None: SimpleNamespace(flow=flow, request_id=request_id),
+            'DeclinedRunRequest': SimpleNamespace, 'HTTPException': HTTPException,
             '_check_flow_or_400': executor.validate_flow, '_run_lock': self.lock,
             '_sync_repeat': lambda _: {}, '_spawn': asyncio.create_task,
             '_sync_run_state': sync_state,
+            '_shutting_down': False, '_pending_start': None,
         }
         exec(compile(ast.Module(body=functions, type_ignores=[]), '<main control functions>', 'exec'), self.ns)
+
+    async def test_no_new_flow_or_debug_input_after_exit_begins(self):
+        self.ns['_shutting_down'] = True
+        await self.ns['_toggle_run']()
+        self.assertIsNone(self.ex.task)
+        with self.assertRaisesRegex(Exception, '正在退出'):
+            await self.ns['run'](self.ns['RunRequest'](self.ex.current_flow))
+        with self.assertRaisesRegex(Exception, '正在退出'):
+            await self.ns['_manual_input'](lambda: self.fail('should not send input'))
 
     async def test_cached_flow_fallback_uses_working_start_path(self):
         with patch.object(inputctl, 'key_down'), patch.object(inputctl, 'key_up'):
@@ -312,9 +323,61 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.ex.run_generation, 1)
         self.assertFalse(self.ex.running)
 
+    async def test_editor_decline_is_reported_without_starting_an_old_cached_flow(self):
+        reason = '请先应用 AI 草稿'
+
+        async def reply(message):
+            self.assertEqual(message['type'], 'run_request')
+            await self.ns['decline_run'](SimpleNamespace(request_id=message['request_id'], reason=reason))
+
+        self.ns['manager'].connections.add(object())
+        self.ns['manager'].broadcast = reply
+        await self.ns['_toggle_run']('悬浮框')
+        self.assertEqual(self.ex.run_generation, 0)
+        self.assertEqual(self.logs[-1]['message'], f'悬浮框：{reason}')
+
+    async def test_blocked_cache_reports_its_reason_without_an_editor(self):
+        self.ex.current_flow = {'nodes': [], 'edges': [], 'run_block_reason': '请先补齐草稿中的点击坐标'}
+        await self.ns['_toggle_run']('悬浮框')
+        self.assertEqual(self.ex.run_generation, 0)
+        self.assertEqual(self.logs[-1]['message'], '悬浮框：请先补齐草稿中的点击坐标')
+
+    async def test_repeated_start_and_late_editor_reply_do_not_replay_cached_flow(self):
+        requested = asyncio.Event()
+        request = {}
+        self.ex.current_flow = {'nodes': [fixtures.node('wait', 'delay', ms=20)], 'edges': []}
+
+        async def observe(message):
+            request.update(message)
+            requested.set()
+
+        self.ns['manager'].connections.add(object())
+        self.ns['manager'].broadcast = observe
+        started = asyncio.create_task(self.ns['_toggle_run']('悬浮框'))
+        await asyncio.wait_for(requested.wait(), timeout=1)
+        await self.ns['_toggle_run']('悬浮框')
+        await started
+        await self.ex.task
+        self.assertEqual(self.ex.run_generation, 1)
+        self.assertEqual(sum(item.get('message') == '悬浮框：启动脚本' for item in self.logs), 1)
+
+        late = self.ns['RunRequest'](self.ex.current_flow, request['request_id'])
+        self.assertEqual(await self.ns['run'](late), {'ok': False})
+        self.assertEqual(self.ex.run_generation, 1)
+
+    async def test_queued_run_cannot_overwrite_a_new_blocked_cache(self):
+        flow = {'nodes': [fixtures.node('wait', 'delay', ms=20)], 'edges': []}
+        await self.ns['run'](self.ns['RunRequest'](flow))
+        preview = {'nodes': [], 'edges': [], 'run_block_reason': '请先应用 AI 草稿'}
+        await self.ns['load_flow'](self.ns['RunRequest'](preview))
+        await self.ex.task
+        self.assertEqual(self.ex.current_flow, preview)
+        await self.ns['_toggle_run']('悬浮框')
+        self.assertEqual(self.ex.run_generation, 1)
+
     async def test_immediate_stop_before_task_start_is_not_lost(self):
         with patch.object(inputctl, 'key_down') as down:
-            await self.ns['run'](SimpleNamespace(flow=self.ex.current_flow))
+            await self.ns['run'](self.ns['RunRequest'](self.ex.current_flow))
             self.ex.stop()
             await self.ex.task
         down.assert_not_called()

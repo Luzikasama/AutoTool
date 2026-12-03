@@ -41,6 +41,7 @@ export interface DocMeta {
 export interface RootData {
   name: string
   repeat: number
+  fromAiDraft: boolean
   boundWindow: { hwnd: number; title: string } | null
   screen: { width: number; height: number } | null
   windowRect: any | null
@@ -56,6 +57,7 @@ function emptyRoot(name = '未命名脚本'): RootData {
   return {
     name,
     repeat: 1,
+    fromAiDraft: false,
     boundWindow: null,
     screen: null,
     windowRect: null,

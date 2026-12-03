@@ -14,6 +14,7 @@ const emit = defineEmits<{
 
 const message = useMessage()
 const image = ref('')
+const dpi = ref<number | null>(null)
 const loading = ref(false)
 const windows = ref<WindowInfo[]>([])
 const selectedWindow = ref<number | null>(null)
@@ -64,6 +65,7 @@ async function capture() {
     const win = selectedWindow.value || null
     const r = await engine.screenshot(win)
     image.value = r.image
+    dpi.value = r.dpi ?? null
   } catch (e: any) {
     error.value = e.message
   } finally {
@@ -173,6 +175,7 @@ async function confirmRegion() {
     frame_w: imgEl.value.naturalWidth,
     frame_h: imgEl.value.naturalHeight,
     source: selectedWindow.value ? 'window' : 'screen',
+    dpi: dpi.value,
   }
   try {
     const r = await engine.captureTemplate(dataUrl, undefined, meta)

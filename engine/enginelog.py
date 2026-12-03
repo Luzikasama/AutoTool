@@ -211,6 +211,13 @@ def setup(max_bytes: int = _DEFAULT_MAX_BYTES, backups: int = _DEFAULT_BACKUPS) 
                 lg.propagate = False
                 lg.setLevel(logging.INFO)
 
+            # Keep routine AI transport messages out of the diagnostic log.
+            for name in ("mcp", "httpx2"):
+                lg = logging.getLogger(name)
+                lg.handlers = [handler]
+                lg.propagate = False
+                lg.setLevel(logging.WARNING)
+
             sys.excepthook = _excepthook
             threading.excepthook = _thread_excepthook
             _ready = True
@@ -305,7 +312,8 @@ def note_broadcast(message: dict) -> None:
             level = _LEVELS.get(str(message.get("level") or "info").lower(), logging.INFO)
             step = str(message.get("step") or "").strip()
             text = str(message.get("message") or "")
-            _logger.log(level, "运行｜%s%s", f"[{step}] " if step else "", text)
+            run_id = str(message.get('run_id') or '')
+            _logger.log(level, "运行｜%s%s%s", f"[{run_id}] " if run_id else "", f"[{step}] " if step else "", text)
         elif mtype in ("state", "overlay", "repeat"):
             _logger.info("事件｜%s", json.dumps(message, ensure_ascii=False))
     except Exception:

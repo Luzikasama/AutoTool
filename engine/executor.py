@@ -43,6 +43,8 @@ from typing import Any, Callable
 import inputctl
 import appconfig
 import inputtrace
+from appversion import VERSION
+from runreports import RunReport
 from parallelflow import parallel_plan, finite_ms, MAX_ACTIVE_TRACKS, validate_parallel_regions
 from timeschedule import compile_segment
 from flatgraph import compile_flow
@@ -305,6 +307,7 @@ class Executor:
         self.input_cleanup_error = ''
         self._input_session = None
         self.input_trace: inputtrace.InputTrace | None = None
+        self.report: RunReport | None = None
 
         # ---- 一次运行的执行上下文（run() 里设置，节点实现直接读）----
         self.vars = VarScope()
@@ -406,9 +409,11 @@ class Executor:
     async def log(self, level: str, msg: str, step: str | None = None) -> None:
         if level == 'error':
             inputtrace.emit('node_error', **({'node_id':str(step)} if step else {}))
-        await self.broadcast(
-            {"type": "log", "level": level, "message": msg, "step": step, "ts": time.time()}
-        )
+        row = {"type": "log", "level": level, "message": msg, "step": step, "ts": time.time()}
+        if self.report is not None:
+            row['run_id'] = self.report.run_id
+            self.report.note_log(row)
+        await self.broadcast(row)
         # 广播现在只入队；纯变量/零延时流程也必须给停止请求和发送任务执行机会。
         await asyncio.sleep(0)
 
@@ -455,12 +460,11 @@ class Executor:
         旧代码在找图里手工加过一次 offset，在判断里忘了加 —— 统一从这里出，
         就不会再出现"找图和判断坐标不一致"这类只有换窗口才暴露的问题。
         """
-        use_window = scope_mode == 'window' or (scope_mode == 'auto' and self.window_hwnd)
-        if use_window and self.window_hwnd:
-            rect = window.get_window_rect(self.window_hwnd)
-            # mss 区域截图：快，但要求窗口可见
-            return window.capture_window_fast(self.window_hwnd), rect['left'], rect['top']
-        return vision.grab_frame(), 0, 0
+        frame, x, y, _ = self.match_capture(scope_mode)
+        return frame, x, y
+
+    def match_capture(self, scope_mode: str):
+        return vision.capture_for_flow(scope_mode, self.window_hwnd)
 
     def grab_region(self, region: dict):
         """按"屏幕坐标的矩形"截图（OCR / 颜色检测的自定义区域走这里）。"""
@@ -629,29 +633,51 @@ class Executor:
     async def run(self, flow: dict, *, prepared: bool = False) -> None:
         if not prepared:
             self.prepare_run()
+            self.current_flow = flow
         # 每次运行独立持有输入；收尾不会松开调试接口或其他来源持有的键。
         session = inputctl.InputSession()
         self._input_session = session
         meta = flow if isinstance(flow, dict) else {}
+        binding = meta.get('window')
         recorder = inputtrace.InputTrace(str(meta.get('name') or ''), str(meta.get('client_doc_id') or ''), self._pause_total_ms)
         self.input_trace = recorder
+        report = RunReport(recorder.run_id, recorder.name, bool(appconfig.get('capture_failure_frames', False)))
+        self.report = report
         with inputctl.input_owner(session), inputtrace.scope(
             recorder=recorder, script_id=str(meta.get('source_script_id') or ''),
             group_path=list(meta.get('source_group_path') or []), node_id='', node_type='', path=str(meta.get('name') or '主脚本'),
+            target_window=binding.get('hwnd') if isinstance(binding, dict) else None,
         ):
+            status = 'failed'
             try:
-                await self._run_flow(flow)
+                await asyncio.to_thread(report.write, VERSION, 'running')
+                status = await self._run_flow(flow)
+            except asyncio.CancelledError:
+                status = 'stopped'
+                raise
             finally:
                 recorder.finish()
+                if status == 'completed' and report.errors:
+                    status = 'completed_with_errors'
+                try:
+                    await asyncio.to_thread(report.write, VERSION, status, recorder.snapshot())
+                finally:
+                    self.report = None
+                    self.running = False
+                    self.resume()
+                    try:
+                        await self._state('idle')
+                    except Exception:
+                        pass
 
-    async def _run_flow(self, flow: dict) -> None:
-        self.current_flow = flow
+    async def _run_flow(self, flow: dict) -> str:
         # 关键：置位 running 之后的全部逻辑都必须落在 try/finally 内。
         self.running = True
         self.call_stack = []
+        completed = False
         try:
             if self.stopped:
-                return
+                return 'stopped'
             if self._failed_input_owner is not None:
                 await asyncio.to_thread(inputctl.release_all, owner=self._failed_input_owner)
                 self._failed_input_owner = None
@@ -676,7 +702,7 @@ class Executor:
                 repeat = max(1, int(flow.get("repeat", 1)))
             except ValueError as e:
                 await self.log("error", f"流程数据无效，已拒绝执行: {e}")
-                return
+                return 'failed'
 
             problems = validate_scripts(flow)
             if problems:
@@ -684,7 +710,7 @@ class Executor:
                     for line in str(msg).split("\n"):
                         await self.log("error", line)
                 await self.log("error", "脚本调用关系有问题，本次拒绝执行（原因见上面的日志）")
-                return
+                return 'failed'
 
             # 结构上没问题、但很可能不是用户本意的地方：提示一次再跑，不拦
             try:
@@ -719,13 +745,14 @@ class Executor:
 
             await self._run_graph(nodes, edges, repeat)
             if self.stopped:
-                return
-            await self.log("info", "流程执行完成")
-            self._ov(repeat, repeat, "流程执行完成")
+                return 'stopped'
+            completed = True
+            return 'completed'
         except Exception as e:
             await self.log("error", f"执行异常: {e}")
             self._ov(0, 0, f"执行异常：{e}")
             traceback.print_exc()
+            return 'failed'
         finally:
             if self._input_session is not None:
                 self._input_session.closed = True
@@ -737,7 +764,7 @@ class Executor:
             try:
                 released = await asyncio.to_thread(inputctl.release_all, owner=inputctl.current_owner())
                 if released:
-                    await self.log("warn", f"收尾：已自动松开 {released} 个未配对释放的按键")
+                    await self.log("warn", f"收尾：已自动松开 {released} 项未配对释放的键鼠输入")
             except Exception as e:
                 self._failed_input_owner = inputctl.current_owner()
                 self.input_cleanup_error = str(e)
@@ -745,12 +772,13 @@ class Executor:
                     await self.log("error", f"输入清理失败，下一次运行前必须重试清理: {e}")
                 except Exception:
                     pass
-            self.running = False
-            self.resume()
-            try:
-                await self._state("idle")
-            except Exception:
-                pass
+            if self.input_trace and self.input_trace.unfocused_key_downs:
+                await self.log('warn', f'有 {self.input_trace.unfocused_key_downs} 次键盘按下时绑定窗口不在前台；目标可能未收到按键')
+            if completed:
+                errors = self.report.errors if self.report else 0
+                summary = f'流程执行结束（有 {errors} 条错误，见运行记录）' if errors else '流程执行完成'
+                await self.log('warn' if errors else 'info', summary)
+                self._ov(repeat, repeat, summary)
 
     async def _run_graph(
         self, nodes: list, edges: list, repeat: int, scope: str = "", as_script: bool = True, timed: bool = False

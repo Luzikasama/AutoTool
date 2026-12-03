@@ -91,7 +91,6 @@ export function connectSimple(nodes: any[], edges: any[], conn: {source:string;t
   const projection = simpleProjection(nodes,edges)
   const source = projection.recipes.get(conn.source)
   const target = projection.owner.get(conn.target) || conn.target
-  if(!source)edges=edges.filter(e=>!(e.source===conn.source&&(e.sourceHandle||'')===(conn.sourceHandle||'')))
   const add = (from: string, handle: string|null) => {
     const next = {id:`e-${from}-${handle||'out'}-${target}`,source:from,target,sourceHandle:handle}
     if (edges.some(e => e.source===from && (e.sourceHandle||'')===(handle||''))) throw new Error('这个出口已经连接，请先删除原连线')

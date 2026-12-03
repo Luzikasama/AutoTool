@@ -97,7 +97,7 @@ class ParallelTests(unittest.IsolatedAsyncioTestCase):
         def match(*args):
             time.sleep(.07)
             return True, 10, 20, .99, 1
-        with patch.object(vision,'load_template',return_value=object(),create=True), patch.object(vision,'load_template_meta',return_value={},create=True), patch.object(vision,'match_template_auto',side_effect=match,create=True):
+        with patch.object(vision,'load_template',return_value=object(),create=True), patch.object(vision,'load_template_meta',return_value={},create=True), patch.object(vision,'match_template_auto',side_effect=match,create=True), patch.object(vision,'capture_for_flow',return_value=(object(),0,0,{}),create=True), patch.object(vision,'match_details',return_value={},create=True):
             await self.start([track('main',[node('find','find_image',template='fake',timeout_ms=500)]),track('side',[key('k','w',20)])])
         found = next(e for e in self.events('node_end') if e['node_id'] == 'find')
         down = next(e for e in self.events('down') if e['key'] == 'w')

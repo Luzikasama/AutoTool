@@ -22,20 +22,22 @@ import AppIcon from './AppIcon.vue'
  */
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { NButton, NModal, NRadioButton, NRadioGroup, NSlider, NSwitch, useMessage } from 'naive-ui'
-import { engine, type HotkeyBinding } from '../api/client'
+import { engine, type DiagnosticSettings, type HotkeyBinding } from '../api/client'
 import { useUiStore } from '../stores/ui'
 import { useEngineStore } from '../stores/engine'
 import { APPEARANCE_OPTIONS, appearanceLabel } from '../lib/appearance'
 import { clampPan, drawRect, outputSize } from '../lib/bgCrop'
 import HintIcon from './HintIcon.vue'
+import AiSettings from './AiSettings.vue'
 
 const show = defineModel<boolean>('show', { default: false })
+const props = defineProps<{initialTab?: 'general' | 'ai'}>()
 const ui = useUiStore()
 const eng = useEngineStore()
 const message = useMessage()
 
 // ---------- 左侧导航 ----------
-type NavKey = 'general' | 'appearance' | 'hotkeys' | 'data' | 'about'
+type NavKey = 'general' | 'appearance' | 'hotkeys' | 'data' | 'about' | 'ai'
 
 const NAV_GROUPS: { title?: string; items: { key: NavKey; label: string; icon: string }[] }[] = [
   {
@@ -43,6 +45,7 @@ const NAV_GROUPS: { title?: string; items: { key: NavKey; label: string; icon: s
       { key: 'general', label: '通用', icon: 'settings' },
       { key: 'appearance', label: '外观', icon: 'palette' },
       { key: 'hotkeys', label: '快捷键', icon: 'keyboard' },
+      { key: 'ai', label: 'AI', icon: 'zap' },
     ],
   },
   {
@@ -64,6 +67,7 @@ const NAV_TITLES: Record<NavKey, string> = {
   hotkeys: '快捷键',
   data: '数据管理',
   about: '关于',
+  ai: 'AI',
 }
 
 /** 当前设置行所在的右栏文本，标题栏显示（截图里顶部那行大字） */
@@ -73,9 +77,12 @@ const NAV_HINT: Record<NavKey, string> = {
   hotkeys: '全局快捷键在本机生效，任何时候都能用',
   data: '本机保存了什么、脚本文件里有什么',
   about: '版本信息与项目链接',
+  ai: '配置应用内模型和本机 MCP',
 }
 
 const nav = ref<NavKey>('general')
+watch(() => props.initialTab, tab => { if (tab) selectNav(tab) })
+watch(show, open => { if (open && props.initialTab) selectNav(props.initialTab) })
 
 /** 切换分页 = 放弃正在进行的截取（否则换了页还留着半截裁剪状态） */
 function selectNav(k: NavKey) {
@@ -103,6 +110,32 @@ async function openUrl(url: string) {
 
 // ---------- 通用 ----------
 const inputBusy=ref(false)
+const diagnostics = ref<DiagnosticSettings>({ close_action: 'tray', capture_failure_frames: false })
+const diagnosticsReady = ref(false)
+const diagnosticsBusy = ref(false)
+
+async function readDiagnostics() {
+  diagnosticsReady.value = false
+  try {
+    diagnostics.value = await engine.diagnosticSettings()
+    diagnosticsReady.value = true
+  } catch { /* 保持禁用，重新连接或打开设置时再读 */ }
+}
+
+async function saveDiagnostics(value: Partial<DiagnosticSettings>) {
+  diagnosticsBusy.value = true
+  try {
+    diagnostics.value = await engine.setDiagnosticSettings(value)
+  } catch (error: any) {
+    message.error('保存设置失败：' + error.message)
+  } finally {
+    diagnosticsBusy.value = false
+  }
+}
+
+watch([show, () => eng.connected], ([visible, connected]) => {
+  if (visible && connected) void readDiagnostics()
+}, { immediate: true })
 async function onBackgroundClick(value:boolean){
   inputBusy.value=true
   try{await eng.setBackgroundClick(value)}catch(error:any){message.error(error.message || '保存后台点击设置失败')}finally{inputBusy.value=false}
@@ -562,6 +595,34 @@ onBeforeUnmount(() => {
           <template v-else-if="nav === 'general'">
             <div class="st-group-label">常规</div>
             <div class="st-card"><div class="st-row"><div class="st-row-main"><div class="st-row-title">后台点击</div><div class="st-row-desc">点击投递至绑定窗口，不移动系统鼠标。支持情况取决于目标软件；移动、拖拽、长按与键盘操作沿用真实输入。</div></div><div class="st-row-ctl"><n-switch :value="eng.backgroundClick" :loading="inputBusy" :disabled="inputBusy || !eng.connected" aria-label="后台点击" @update:value="onBackgroundClick" /></div></div></div>
+            <div v-if="eng.desktop" class="st-card">
+              <div class="st-row">
+                <div class="st-row-main">
+                  <div class="st-row-title">关闭主窗口时</div>
+                  <div class="st-row-desc">缩到托盘时继续当前流程；可以从托盘停止运行或退出。</div>
+                </div>
+                <div class="st-row-ctl">
+                  <n-radio-group :value="diagnostics.close_action" :disabled="!eng.connected || !diagnosticsReady || diagnosticsBusy"
+                    @update:value="(v) => saveDiagnostics({ close_action: v as DiagnosticSettings['close_action'] })">
+                    <n-radio-button value="tray">最小化到托盘</n-radio-button>
+                    <n-radio-button value="exit">退出程序</n-radio-button>
+                  </n-radio-group>
+                </div>
+              </div>
+            </div>
+            <div class="st-card">
+              <div class="st-row">
+                <div class="st-row-main">
+                  <div class="st-row-title">保存识图失败截图</div>
+                  <div class="st-row-desc">下次运行起生效，每次最多保留三张。截图仅在本机保存，可选择是否随诊断包导出。</div>
+                </div>
+                <div class="st-row-ctl">
+                  <n-switch :value="diagnostics.capture_failure_frames" :loading="diagnosticsBusy"
+                    :disabled="!eng.connected || !diagnosticsReady" aria-label="保存识图失败截图"
+                    @update:value="(v: boolean) => saveDiagnostics({ capture_failure_frames: v })" />
+                </div>
+              </div>
+            </div>
             <div class="st-card"><div class="st-row"><div class="st-row-main"><div class="st-row-title">运行时间容差 <HintIcon text="动作与并发关系按本次运行比较；时间偏差在容差内为绿色，超出为红色。找图提前完成属于正常，暂停不计入偏差。" /></div></div><div class="st-row-ctl"><input class="timeline-tolerance" type="number" min="0" max="10000" step="1" aria-label="运行时间容差" :value="ui.timelineTolerance" @change="ui.setTimelineTolerance(($event.target as HTMLInputElement).value)"> ms</div></div></div>
             <div class="st-card">
               <div class="st-row">
@@ -628,6 +689,7 @@ onBeforeUnmount(() => {
           </template>
 
           <!-- ---------------- 外观 ---------------- -->
+          <AiSettings v-else-if="nav === 'ai' && show" />
           <template v-else-if="nav === 'appearance'">
             <div class="st-group-label">
               背景

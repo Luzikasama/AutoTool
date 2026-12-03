@@ -29,6 +29,12 @@
 | websockets | 17.1 | BSD-3-Clause |
 | anyio | — | MIT |
 | mss | 10.2.0 | MIT |
+| MCP Python SDK（mcp、mcp-types） | 2.3.0 | MIT |
+| httpx2 / httpcore2 | 2.16.2 | BSD-3-Clause |
+| RapidOCR（rapidocr_onnxruntime，含 PP-OCR 推理模型） | 1.2.3 | Apache-2.0 |
+| ONNX Runtime（CPU） | 1.29.0 | MIT |
+| Pyclipper | 1.4.0 | MIT |
+| Shapely（Windows 版本含 GEOS） | 2.1.2 | BSD-3-Clause（GEOS 另有许可，见其随附声明） |
 | CPython / Python 标准库 | 3.13.x | PSF-2.0 |
 | tkinter（Python 标准库模块，悬浮框使用） | 3.13.x | PSF-2.0 |
 | Tcl/Tk（tkinter 依赖的原生库，随 Python 分发） | 8.6 | Tcl/Tk License（BSD 风格） |
@@ -71,19 +77,6 @@
 
 ---
 
-## 四、已声明但**未**打包的依赖
-
-`engine/requirements.txt` 中列出了 OCR 相关依赖，但当前版本**尚未实现 OCR 节点**，因此 PyInstaller 不会把它们打进发行版：
-
-| 组件 | 版本 | 许可 |
-|---|---|---|
-| rapidocr_onnxruntime | 1.2.3 | Apache-2.0 |
-| onnxruntime | 1.29.0 | MIT |
-
-一旦接入 OCR 节点，它们就会被打包进发行版，届时请把它们移入第一节。
-
----
-
-## 五、免责
+## 四、免责
 
 本文件仅出于合规说明目的整理，**不构成法律意见**。若需商用分发，建议自行复核上述各组件的许可原文。

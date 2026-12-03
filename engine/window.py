@@ -1,11 +1,10 @@
-"""窗口模块：枚举任务栏窗口、获取窗口区域、截图指定窗口（ctypes + mss）。"""
+"""窗口模块：枚举任务栏窗口、获取窗口区域、截图指定窗口（Win32）。"""
 import ctypes
 import os
 import time
 from ctypes import wintypes
 
 import cv2
-import mss
 import numpy as np
 
 user32 = ctypes.windll.user32
@@ -20,6 +19,7 @@ WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_APPWINDOW = 0x00040000
 DWMWA_CLOAKED = 14
 SW_RESTORE = 9
+SW_SHOW = 5
 SW_SHOWNOACTIVATE = 4
 
 
@@ -50,6 +50,17 @@ def get_window_rect(hwnd: int) -> dict:
         "width": r.right - r.left,
         "height": r.bottom - r.top,
     }
+
+
+def capture_dpi(hwnd: int | None = None) -> int | None:
+    try:
+        if hwnd:
+            get_dpi = user32.GetDpiForWindow
+            get_dpi.argtypes, get_dpi.restype = [wintypes.HWND], wintypes.UINT
+            return int(get_dpi(hwnd)) or None
+        return int(user32.GetDpiForSystem()) or None
+    except (AttributeError, OSError):
+        return None
 
 
 def _get_exstyle(hwnd: int) -> int:
@@ -225,17 +236,6 @@ def _capture_printwindow(hwnd: int, w: int, h: int):
         return None
 
 
-def capture_window_fast(hwnd: int) -> np.ndarray:
-    """用 mss 区域截图（快，要求窗口可见/未被遮挡），返回 BGR。"""
-    rect = get_window_rect(hwnd)
-    if rect["width"] <= 0 or rect["height"] <= 0:
-        raise ValueError("窗口不可见或尺寸无效")
-    with mss.mss() as sct:
-        mon = {"left": rect["left"], "top": rect["top"], "width": rect["width"], "height": rect["height"]}
-        raw = sct.grab(mon)
-        return cv2.cvtColor(np.array(raw), cv2.COLOR_BGRA2BGR)
-
-
 def _process_exe(pid: int) -> str:
     """取进程可执行文件名（小写，仅文件名），失败返回空串。"""
     try:
@@ -376,14 +376,14 @@ def find_webui_window(page_title: str, exclude_pids: set[int] | None = None) -> 
     return matched[0]
 
 
-def find_window_of_pid(pid: int, hint: str = "") -> dict | None:
+def find_window_of_pid(pid: int, hint: str = "", include_hidden: bool = False) -> dict | None:
     """按进程号找它的**主窗口**（桌面壳的原生窗口）。
 
     桌面版里悬浮框的「回到界面」要切回的是壳创建的 Tauri 窗口。它的进程名是
     `autotool.exe`，被 `find_webui_window` 的「必须像浏览器」规则明确排除，
     所以走另一条路：直接按**父进程 pid** 枚举窗口，不再猜进程名。
 
-    只认「可见 + 有标题 + 没有 owner」的顶层窗口（有 owner 的是对话框/工具窗），
+    匹配有标题且没有 owner 的顶层窗口；托盘恢复时也允许隐藏的窗口。
     排除工具栏样式与浏览器内核以外的控制台宿主；优先未最小化、面积最大的那个。
     """
     if not pid:
@@ -400,7 +400,7 @@ def find_window_of_pid(pid: int, hint: str = "") -> dict | None:
     proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     def _cb(hwnd, _lparam):
-        if not user32.IsWindowVisible(hwnd):
+        if not include_hidden and not user32.IsWindowVisible(hwnd):
             return True
         # 有 owner 的顶层窗口是对话框/工具窗，不是主窗口
         try:
@@ -455,7 +455,7 @@ def find_window_of_pid(pid: int, hint: str = "") -> dict | None:
     return matched[0]
 
 
-def focus_window(hwnd: int) -> bool:
+def focus_window(hwnd: int, show_hidden: bool = False) -> bool:
     """把窗口恢复（若已最小化）并切到前台，成功返回 True。
 
     用同步的 ShowWindow 而不是 ShowWindowAsync：后者只是把请求投递到目标线程的
@@ -464,6 +464,8 @@ def focus_window(hwnd: int) -> bool:
     try:
         if user32.IsIconic(hwnd):
             user32.ShowWindow(hwnd, SW_RESTORE)
+        elif show_hidden and not user32.IsWindowVisible(hwnd):
+            user32.ShowWindow(hwnd, SW_SHOW)
         if user32.SetForegroundWindow(hwnd):
             return True
         # 兜底：把本线程输入附加到当前前台线程后再切换（Windows 限制前台切换权限）
@@ -537,20 +539,6 @@ def find_window_by_title(keyword: str) -> dict | None:
         return None
     matched.sort(key=lambda w: (w['minimized'], -(w['rect']['width'] * w['rect']['height'])))
     return matched[0]
-
-
-def window_rect_with_offset(hwnd: int) -> dict:
-    """窗口矩形 + 客户区原点在屏幕上的位置。
-
-    截屏坐标自窗口左上角算起，而 mss 抓的是屏幕区域 —— 两者差一个 rect.left/top。
-    统一由这里提供，避免每一处调用各算一遍（旧代码里就漏过 offset）。
-    """
-    rect = get_window_rect(hwnd)
-    return {
-        **rect,
-        'offset_x': rect['left'],
-        'offset_y': rect['top'],
-    }
 
 
 def minimize_window(hwnd: int) -> bool:

@@ -3,7 +3,7 @@ import AppIcon from '../components/AppIcon.vue'
 import ProjectSearch from '../components/ProjectSearch.vue'
 import FlowEdge from '../components/FlowEdge.vue'
 import {connectionIssue,wireLabel} from '../lib/flowConnections'
-import {mergeCard,layoutRecording,cardConnection} from '../lib/graphPresentation'
+import {mergeCard,layoutRecording,cardConnection,findFreeCanvasPosition,arrangeCanvasGraph,type CanvasRect} from '../lib/graphPresentation'
 import {reorderTimeline,settleAbsoluteAxis} from '../lib/timelineEditing'
 import DockWorkspace from '../components/DockWorkspace.vue'
 import {useWorkspaceStore} from '../stores/workspace'
@@ -23,7 +23,7 @@ import {serializeFlowGraph} from '../lib/serializeFlow'
  * 统一由 stores/engine.ts 持有 —— 引擎只允许一条页面连接，每个标签各连一次是错的。
  */
 import { computed, markRaw, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
-import { VueFlow, MarkerType, ConnectionLineType, type Connection } from '@vue-flow/core'
+import { VueFlow, MarkerType, ConnectionLineType, type Connection, type EdgeChange, type NodeChange, type XYPosition } from '@vue-flow/core'
 import { Background } from '@vue-flow/background'
 import {
   NAlert,
@@ -47,7 +47,11 @@ import { editTimedNode, splitRecording, recordingFlow } from '../lib/timedSegmen
 import { containerTimeline,compileProjectTimeline } from '../lib/inputTimeline'
 import { simpleProjection, createSimpleImage, connectSimple, updateSimpleImage, SIMPLE_TYPES, SIMPLE_FIELDS } from '../lib/simpleFlow'
 import { useUiStore } from '../stores/ui'
-import { engine } from '../api/client'
+import { engine, type MatchDetails } from '../api/client'
+import RunHistory from '../components/RunHistory.vue'
+import AiAssistant from '../components/AiAssistant.vue'
+import { useAiStore } from '../stores/ai'
+import { materializeAiDraft } from '../lib/aiRecording'
 import { useProjectStore } from '../stores/project'
 import { useDocsStore } from '../stores/docs'
 import { useEngineStore } from '../stores/engine'
@@ -245,22 +249,75 @@ const paletteCat = ref<NodeCategory>('input')
 
 const nodes = ref<any[]>([])
 const edges = ref<any[]>([])
+const draggedPositions = new Map<string, XYPosition>()
 const projection = computed(() => simpleProjection(nodes.value,edges.value))
-const displayGraph=computed(()=>foldedGraph(simpleMode.value?projection.value.nodes:nodes.value,simpleMode.value?projection.value.edges:edges.value))
-const canvasNodes=computed({
- get:()=>displayGraph.value.nodes,
- set:(value:any[])=>{
-   const keep=new Set(value.map(n=>n.id)),removed=new Set<string>()
-   for(const n of displayGraph.value.nodes)if(!keep.has(n.id))(simpleMode.value?projection.value.recipes.get(n.id)?.ids || [n.id]:[n.id]).forEach(id=>removed.add(id))
-   for(const id of [...removed])for(const child of nodes.value.find(n=>n.id===id)?.data.foldMembers || [])removed.add(child)
-   if(removed.size){const r=removeCanvasNodes(nodes.value,edges.value,removed);nodes.value=r.nodes;edges.value=r.edges}
-   for(const item of value){const n=nodes.value.find(n=>n.id===item.id);if(!n)continue;const old=simpleMode.value?n.data.simplePosition || n.position:n.position;if(item.position&&(old?.x!==item.position.x||old?.y!==item.position.y)){if(simpleMode.value)n.data.simplePosition={...item.position};else n.position={...item.position}}if(n.selected!==item.selected)n.selected=item.selected}
- }
+const displayGraph = computed(() => {
+  const graph = simpleMode.value ? projection.value : {nodes: nodes.value, edges: edges.value}
+  const folded = foldedGraph(graph.nodes, graph.edges)
+  // 选择状态等变化可能重新生成简易投影，拖动中的节点仍使用画布的实时位置。
+  if (draggedPositions.size) folded.nodes = folded.nodes.map(node => {
+    const position = draggedPositions.get(node.id)
+    return position ? {...node, position} : node
+  })
+  return folded
 })
-const canvasEdges=computed({
- get:()=>displayGraph.value.edges.map(e=>({...e,type:'wire',markerEnd:{type:MarkerType.ArrowClosed,width:18,height:18},label:wireLabel(displayGraph.value.nodes,e),data:{canEdit:!project.running}})),
- set:(value:any[])=>{const keep=new Set(value.map(e=>e.id)),remove=new Set(displayGraph.value.edges.filter(e=>!keep.has(e.id)).flatMap(e=>e.originalIds || [e.id]));if(remove.size)edges.value=edges.value.filter(e=>!remove.has(e.id));for(const item of value)for(const id of item.originalIds || [item.id]){const e=edges.value.find(e=>e.id===id);if(e&&e.selected!==item.selected)e.selected=item.selected}}
-})
+const canvasEdges = computed(() => displayGraph.value.edges.map(edge => ({
+  ...edge, type: 'wire',
+  markerEnd: {type: MarkerType.ArrowClosed, width: 18, height: 18},
+  label: wireLabel(displayGraph.value.nodes, edge),
+  data: {canEdit: !project.running},
+})))
+
+function canvasPosition(node: any): XYPosition {
+  return simpleMode.value ? node.data.simplePosition || node.position : node.position
+}
+
+function setCanvasPosition(node: any, position: XYPosition) {
+  const point = {x: position.x, y: position.y}
+  if (simpleMode.value) node.data.simplePosition = point
+  else node.position = point
+}
+
+function onCanvasNodesChange(changes: NodeChange[]) {
+  if (!props.active) return
+  let moved = false
+  for (const change of changes) {
+    if (change.type !== 'select' && change.type !== 'position') continue
+    const node = nodes.value.find(node => node.id === change.id)
+    if (!node) continue
+    if (change.type === 'select') {
+      node.selected = change.selected
+      continue
+    }
+    if (change.dragging) {
+      if (change.position) draggedPositions.set(change.id, change.position)
+      continue
+    }
+    // 松手事件可能只带 dragging，使用最后一次拖动事件给出的坐标。
+    const position = change.position || draggedPositions.get(change.id) || vf?.findNode(change.id)?.position
+    draggedPositions.delete(change.id)
+    const original = canvasPosition(node)
+    if (position && (position.x !== original?.x || position.y !== original?.y)) {
+      if (!moved) pushHistory()
+      setCanvasPosition(node, position)
+      moved = true
+    }
+  }
+  if (moved) {
+    nodes.value = [...nodes.value]
+    pushHistory()
+  }
+}
+
+function onCanvasEdgesChange(changes: EdgeChange[]) {
+  if (!props.active) return
+  for (const change of changes) {
+    if (change.type !== 'select') continue
+    const visible = displayGraph.value.edges.find(edge => edge.id === change.id)
+    const ids = new Set(visible?.originalIds || [change.id])
+    for (const edge of edges.value) if (ids.has(edge.id)) edge.selected = change.selected
+  }
+}
 const selectedId = ref<string | null>(null)
 // 多选（Vue Flow 内建：空白处左键拖拽框选、Ctrl+点击逐个加选）选中的节点 id。
 // 用 selection-change 事件单独记一份，而不是依赖 node.selected —— 合并按钮的
@@ -380,8 +437,75 @@ const capMode = ref<'region' | 'point' | 'rect'>('region')
 // 匹配结果
 const matchVisible = ref(false)
 const matchImage = ref('')
+const matchDetails = ref<MatchDetails | null>(null)
+const matchResult = ref('')
+const runHistoryVisible = ref(false)
+const ai = useAiStore()
+const aiPreview = computed(() => props.active ? ai.preview : null)
+const aiViewport = ref<{fitView: (options?: any) => void} | null>(null)
+function fitAiView(instance: {fitView: (options?: any) => void}) {
+  aiViewport.value = instance
+  instance.fitView({padding:.16})
+}
+watch(() => aiPreview.value?.revision, async () => {
+  if (!aiPreview.value?.flow) return
+  await nextTick()
+  aiViewport.value?.fitView({padding:.16,duration:180})
+})
+const previewGraph = computed(() => {
+  const draft = aiPreview.value
+  if (!draft?.flow) return {nodes:[],edges:[]}
+  const changed = new Set(draft.changed || [])
+  const warned = new Set(draft.warnings?.map(row => row.node_id) || [])
+  const wires = new Set(draft.changed_edges || [])
+  const graph = cloneData(draft.flow)
+  return {
+    nodes:graph.nodes.map(n => ({...n, draggable:false, selectable:false,
+      class:[changed.has(n.id) && 'ai-node-changed', warned.has(n.id) && 'ai-node-warning'].filter(Boolean).join(' ')})),
+    edges:graph.edges.map(e => ({...e, updatable:false, selectable:false, type:'smoothstep',
+      animated:wires.has(e.id), style:{stroke:wires.has(e.id) ? 'var(--accent)' : 'var(--muted)',strokeWidth:2}})),
+  }
+})
+const emptyAiTimeline = {id:'ai', title:'AI 草稿', spans:[], duration:1000, warnings:[]}
+const aiSettingsEmit = defineEmits<{aiSettings:[]}>()
+
+function attachAiSelection() {
+  const selected = new Set([...selIds.value, selectedId.value].filter(Boolean))
+  const descriptors = nodes.value.filter(n => selected.has(n.id)).slice(0,80)
+    .map(n => `${n.data.nodeType}：${n.data.label || ''}`.slice(0,100))
+  if (descriptors.length) ai.context = {...ai.context, name:flowName.value.slice(0,100),nodes:descriptors}
+}
+function attachAiRecording() {
+  const n = selectedNode.value
+  if (n?.data.nodeType !== 'record') return
+  const p = n.data.params
+  if (!p.events?.length || p.events.length > 3000) {
+    message.warning('请选一段包含 1–3000 个事件的录制')
+    return
+  }
+  const fields = ['type','t','key','button','x','y','dx','dy']
+  const events = p.events.map((e: any) => Object.fromEntries(fields.filter(k => e[k] != null).map(k => [k,e[k]])))
+  ai.context = {...ai.context,recording:{name:(n.data.label || '录制').slice(0,100),events,speed:Number(p.speed ?? 1),repeat:Number(p.repeat ?? 1)}}
+}
+function attachAiTemplates() {
+  ai.context = {...ai.context,template_ids:eng.templates.map(t => t.value).slice(0,100)}
+}
+function applyAiDraft() {
+  if (!ai.draft?.flow || ai.draft.status === 'generating') return
+  try {
+    const {flow,warnings} = materializeAiDraft(cloneData(ai.draft.flow))
+    const id = docs.openRoot({name:flow.name,repeat:flow.repeat,fromAiDraft:true,nodes:flow.nodes,edges:flow.edges,
+      variables:flow.variables || [],scripts:normalizeScripts(flow.scripts)}, flow.name)
+    docs.markDirty(id)
+    ai.view = false
+    dock.open('flow')
+    if (warnings.length) message.warning(warnings.map(w => w.message).slice(0,4).join('；'))
+    else message.success('已在新标签打开。检查后可从编辑器或悬浮框启动。')
+  } catch (e: any) { message.error('无法应用草稿：' + e.message) }
+}
 const pickingVisible = ref(false)
 const mousePos = ref({ x: 0, y: 0 })
+const canvasElement = ref<HTMLElement | null>(null)
 // 模板管理
 const tplPreview = ref('')
 const tplPreviewId = ref('')
@@ -438,11 +562,6 @@ function editSimple(change:any) {
   if(project.running || !selectedSimple.value) return
   try {pushHistory();const result=updateSimpleImage(nodes.value,edges.value,selectedId.value!,change);nodes.value=result.nodes;edges.value=result.edges;mirrorToStore();pushHistory()} catch(e:any){message.warning(e.message)}
 }
-function addSimpleJudge() {
-  if(project.running) return
-  pushHistory();const id=`n${++nodeSeq}`,card=createSimpleImage(id,pasteAnchor(),'image_judge','real')
-  nodes.value.push(...card.nodes);edges.value.push(...card.edges);selectedId.value=id;mirrorToStore();pushHistory()
-}
 function openGlobalVariables() {
   if(!tab.value) return
   docs.activeId=tab.value.rootId
@@ -469,7 +588,7 @@ const currentTiming = computed(()=>{
 })
 const searchData=computed(()=>({...root.value,...(!isSub.value&&!isGroup.value?{name:flowName.value,nodes:nodes.value,edges:edges.value}:{}),scripts:{...root.value?.scripts,...(isSub.value?{[tab.value!.scriptId]:{...container()?.obj,name:flowName.value,nodes:nodes.value,edges:edges.value}}:{})}}))
 function locateSearch(source:TimelineSource){locateTimelineNode(source);dock.open('timeline')}
-watch(simpleMode,()=>{advancedParams.value=false;if(simpleMode.value && selectedId.value) selectedId.value=projection.value.owner.get(selectedId.value) || selectedId.value;nextTick(fitView)})
+watch(simpleMode,()=>{draggedPositions.clear();advancedParams.value=false;if(simpleMode.value && selectedId.value) selectedId.value=projection.value.owner.get(selectedId.value) || selectedId.value;nextTick(fitView)})
 watch(selectedId,()=>{advancedParams.value=false})
 watch(focusedFork,f=>{if(f)focusedForkId.value=f.id})
 
@@ -1234,26 +1353,151 @@ provide('wireActions',{insert:(id:string)=>{if(project.running)return;edgeMenu.v
 function onEdgeContextMenu({event,edge}:any){event.preventDefault();event.stopPropagation();edgeMenu.value={id:edge.id,x:event.clientX,y:event.clientY};ctxMenu.value=null}
 function beginWireInsert(){if(!edgeMenu.value)return;pendingEdge.value=edgeMenu.value.id;edgeMenu.value=null;dock.open('palette')}
 function insertParallelOnWire(){if(!edgeMenu.value)return;pendingEdge.value=edgeMenu.value.id;edgeMenu.value=null;addStep('parallel',true)}
-function attachInserted(head:string,tail:string){
- const edge=edges.value.find(e=>e.id===pendingEdge.value)
- if(edge){edges.value=edges.value.filter(e=>e!==edge);edges.value.push({...edge,target:head},{id:`${tail}-${edge.target}`,source:tail,target:edge.target})}
- pendingEdge.value=null
+
+function canvasNodeRect(node: any, useMeasuredSize = false): CanvasRect {
+  const size = useMeasuredSize ? vf?.findNode(node.id)?.dimensions : undefined
+  const label = String(node.data?.foldLabel || node.data?.label || '')
+  const branches = node.data?.nodeType === 'parallel' ? node.data.params?.branches?.length || 0 : 0
+  return {
+    ...(node.position || {x: 0, y: 0}),
+    width: Math.max(size?.width || 0, 224, 74 + label.length * 14, branches ? 302 : 0),
+    height: Math.max(size?.height || 0, 84, branches ? 64 + branches * 18 : 0),
+  }
 }
-function addStep(type:NodeType,force=false){
- if(project.running)return
- dock.open('flow')
- if(type==='variable'&&!force){openVarsTab();return}
- if(type==='join'){const fork=focusedFork.value;if(fork){selectTimelineAction(fork.data.params.join_id);dock.open('flow');return};type='parallel'}
- const id=nextNodeId(),pos=pendingEdge.value?(()=>{const e=edges.value.find(e=>e.id===pendingEdge.value),n=nodes.value.find(n=>n.id===e?.source);return n?{x:n.position.x+230,y:n.position.y}:pasteAnchor()})():pasteAnchor()
- if(type==='parallel'){
-   const pair=createParallel(id,id+'__join',pos);nodes.value.push(...pair.nodes);edges.value.push(...pair.edges);attachInserted(id,id+'__join');focusedForkId.value=id
- }else if(simpleMode.value&&type==='find_image'){
-   const result=createSimpleImage(id,pos);nodes.value.push(...result.nodes);edges.value.push(...result.edges)
-   if(pendingEdge.value){const e=edges.value.find(e=>e.id===pendingEdge.value);if(e){edges.value=edges.value.filter(v=>v!==e);edges.value.push({...e,target:id});edges.value=connectSimple(nodes.value,edges.value,{source:id,target:e.target,sourceHandle:null})}pendingEdge.value=null}
- }else{
-   const meta=metaOf(type);nodes.value.push({id,type:'step',position:pos,data:{nodeType:type,label:meta.label,params:defaultsFor(type),once:false}});attachInserted(id,id)
- }
- selectedId.value=id;mirrorToStore()
+
+function arrangeCanvas() {
+  const graph = simpleMode.value ? projection.value : {nodes: nodes.value, edges: edges.value}
+  const positions = arrangeCanvasGraph(graph.nodes.map(node => {
+    const {width, height} = canvasNodeRect(node, true)
+    const params = node.data.params || {}
+    const ports = node.data.nodeType === 'parallel'
+      ? [params.primary_track, ...(params.branches || []).map((branch: {id: string}) => branch.id)]
+      : ['yes', 'no', 'body', 'next']
+    return {id: node.id, width, height, ports}
+  }), graph.edges)
+  pushHistory()
+  let moved = false
+  for (const node of nodes.value) {
+    const position = positions.get(node.id)
+    const original = canvasPosition(node)
+    if (position && (position.x !== original?.x || position.y !== original?.y)) {
+      setCanvasPosition(node, position)
+      moved = true
+    }
+  }
+  if (moved) {
+    nodes.value = [...nodes.value]
+    mirrorToStore()
+    pushHistory()
+  }
+  fitView()
+}
+
+function positionNewNodes(added: any[], anchor?: XYPosition) {
+  const screen = canvasElement.value?.getBoundingClientRect()
+  let viewport: CanvasRect | undefined
+  let pointer: XYPosition | undefined
+  if (vf && screen?.width && screen.height) {
+    const margin = Math.min(24, screen.width / 6, screen.height / 6)
+    const topLeft = vf.screenToFlowCoordinate({x: screen.left + margin, y: screen.top + margin})
+    const bottomRight = vf.screenToFlowCoordinate({x: screen.right - margin, y: screen.bottom - margin})
+    viewport = {...topLeft, width: bottomRight.x - topLeft.x, height: bottomRight.y - topLeft.y}
+    const mouse = mousePos.value
+    if (mouse.x >= screen.left && mouse.x < screen.right && mouse.y >= screen.top && mouse.y < screen.bottom) {
+      pointer = vf.screenToFlowCoordinate(mouse)
+    }
+  }
+  const occupied: CanvasRect[] = []
+  for (const node of nodes.value) {
+    const rect = canvasNodeRect(node, true)
+    occupied.push(rect)
+    // 简易投影可单独移动，新增片段同时避开两个模式中已有的坐标。
+    const simple = node.data?.simplePosition
+    if (simple && (simple.x !== rect.x || simple.y !== rect.y)) occupied.push({...rect, ...simple})
+  }
+  const rectangles = added.map(node => canvasNodeRect(node))
+  const left = Math.min(...rectangles.map(rect => rect.x))
+  const top = Math.min(...rectangles.map(rect => rect.y))
+  const width = Math.max(...rectangles.map(rect => rect.x + rect.width)) - left
+  const height = Math.max(...rectangles.map(rect => rect.y + rect.height)) - top
+  const point = findFreeCanvasPosition(anchor || pointer || viewport || {x: 80, y: 80}, {width, height}, occupied, viewport)
+  for (const node of added) {
+    node.position = {x: node.position.x + point.x - left, y: node.position.y + point.y - top}
+    if (node.data.simplePosition) node.data.simplePosition = {...node.position}
+  }
+  if (viewport && (point.x < viewport.x || point.x > viewport.x + viewport.width
+    || point.y < viewport.y || point.y > viewport.y + viewport.height)) {
+    const {x, y} = added[0].position
+    const first = rectangles[0]
+    void vf.setCenter(x + first.width / 2, y + first.height / 2, {zoom: vf.getViewport().zoom})
+  }
+}
+
+function appendCanvasNodes(added: any[], nextEdges: any[], selection: string[], anchor?: XYPosition) {
+  positionNewNodes(added, anchor)
+  pushHistory()
+  nodes.value = [...nodes.value, ...added]
+  edges.value = nextEdges
+  const selected = new Set(selection)
+  for (const node of nodes.value) node.selected = selected.has(node.id)
+  selectedId.value = selection[0] || null
+  selIds.value = selection
+  mirrorToStore()
+  pushHistory()
+}
+
+function addStep(type: NodeType, force = false, simpleKind: 'image' | 'image_judge' = 'image') {
+  if (project.running) return
+  dock.open('flow')
+  if (type === 'variable' && !force) {
+    openVarsTab()
+    return
+  }
+  if (type === 'join') {
+    if (focusedFork.value) {
+      selectTimelineAction(focusedFork.value.data.params.join_id)
+      return
+    }
+    type = 'parallel'
+  }
+
+  const id = nextNodeId()
+  const origin = {x: 0, y: 0}
+  const isSimpleImage = simpleMode.value && type === 'find_image'
+  const fragment = type === 'parallel' ? createParallel(id, id + '__join', origin)
+    : isSimpleImage ? createSimpleImage(id, origin, simpleKind)
+    : {nodes: [{id, type: 'step', position: origin, data: {nodeType: type, label: metaOf(type).label, params: defaultsFor(type), once: false}}], edges: []}
+  const displayedWire = displayGraph.value.edges.find(edge => edge.id === pendingEdge.value)
+  pendingEdge.value = null
+  let nextEdges = [...edges.value, ...fragment.edges]
+  let anchor: XYPosition | undefined
+  if (displayedWire) {
+    const ids = new Set(displayedWire.originalIds || [displayedWire.id])
+    const original = edges.value.filter(edge => ids.has(edge.id))
+    const target = original[0]?.target
+    if (!target || original.some(edge => edge.target !== target)) {
+      message.warning('请展开卡片后，选择具体连线插入')
+      return
+    }
+    nextEdges = nextEdges.filter(edge => !ids.has(edge.id))
+    nextEdges.push(...original.map(edge => ({...edge, target: id})))
+    if (isSimpleImage) {
+      try {
+        nextEdges = connectSimple([...nodes.value, ...fragment.nodes], nextEdges, {source: id, target})
+      } catch (error: any) {
+        message.warning(error.message)
+        return
+      }
+    } else {
+      const tail = type === 'parallel' ? id + '__join' : id
+      nextEdges.push({id: `${tail}-${target}`, source: tail, target})
+    }
+    const source = displayGraph.value.nodes.find(node => node.id === displayedWire.source)?.position
+    const destination = displayGraph.value.nodes.find(node => node.id === displayedWire.target)?.position
+    if (source && destination) anchor = {x: (source.x + destination.x) / 2, y: (source.y + destination.y) / 2}
+  }
+  appendCanvasNodes(fragment.nodes, nextEdges, [id], anchor)
+  if (type === 'parallel') focusedForkId.value = id
 }
 function onCanvasMove(e: MouseEvent) {
   mousePos.value = { x: e.clientX, y: e.clientY }
@@ -1314,32 +1558,15 @@ function cutSelection() {
   deleteSelected()
 }
 
-/** 粘贴位置：鼠标所在的画布坐标；拿不到就退回选中节点右下角一点。 */
-function pasteAnchor(): { x: number; y: number } {
-  if (vf && typeof vf.screenToFlowCoordinate === 'function') {
-    try {
-      const p = vf.screenToFlowCoordinate({ x: mousePos.value.x, y: mousePos.value.y })
-      if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) return { x: Math.round(p.x), y: Math.round(p.y) }
-    } catch {
-      /* ignore */
-    }
-  }
-  const base = selectedNode.value?.position
-  return base ? { x: Math.round(base.x + 40), y: Math.round(base.y + 40) } : { x: 80, y: 80 }
-}
-
 function pasteClipboard() {
   const frag = clip.take()
   if (!frag) {
     message.warning('剪贴板里还没有内容：先在画布上选中节点并复制')
     return
   }
-  const at = pasteAnchor()
-  const { nodes: newNodes, edges: newEdges } = materializeFragment(frag, at, () => `n${++nodeSeq}`)
-  nodes.value = [...nodes.value, ...newNodes]
-  edges.value = [...edges.value, ...newEdges]
-  selectedId.value = newNodes[0]?.id ?? null
-  selIds.value = newNodes.map((n) => n.id)
+  const { nodes: newNodes, edges: newEdges } = materializeFragment(frag, {x: 0, y: 0}, nextNodeId)
+  pendingEdge.value = null
+  appendCanvasNodes(newNodes, [...edges.value, ...newEdges], newNodes.map(node => node.id))
   message.success(`已粘贴 ${newNodes.length} 个节点${clip.source && clip.source !== flowName.value ? `（来自「${clip.source}」）` : ''}`)
 }
 
@@ -1429,7 +1656,12 @@ watch(ctxMenu, (m) => {
 watch(
   () => props.active,
   (on) => {
-    if (!on) closeCtxMenu()
+    if (!on) {
+      closeCtxMenu()
+      draggedPositions.clear()
+      pendingEdge.value = null
+      edgeMenu.value = null
+    }
   },
 )
 
@@ -1451,15 +1683,17 @@ function onConnect(conn: Connection,replaceIds:string[]=[]) {
   if(simpleMode.value) {try{edges.value=connectSimple(nodes.value,existing,conn as any);autoBindConnection(nodes.value,edges.value,declarationsOfNode(conn.source),conn.source,conn.target)}catch(e:any){message.warning(e.message)}return}
   if(conn.source===conn.target&&nodes.value.find(n=>n.id===conn.source)?.data.nodeType!=='loop')return
   const port=(conn as any).sourceHandle || null
-  if(existing.some(e=>e.source===conn.source&&(e.sourceHandle || null)===port&&e.target===conn.target))return
-  const next=existing.filter(e=>!(e.source===conn.source&&(e.sourceHandle || null)===port))
-  next.push({
+  const connected = existing.find(e => e.source === conn.source && (e.sourceHandle || null) === port)
+  if (connected) {
+    if (connected.target !== conn.target) message.warning('这个出口已连接，可拖动原连线的端点改接')
+    return
+  }
+  edges.value = [...existing, {
     id: `e-${conn.source}-${(conn as any).sourceHandle || 'out'}-${conn.target}`,
     source: conn.source,
     target: conn.target,
     sourceHandle: (conn as any).sourceHandle || null,
-  })
-  edges.value=next
+  }]
   const bound=autoBindConnection(nodes.value,edges.value,declarationsOfNode(conn.source),conn.source,conn.target)
   if(bound) message.info(`已传递坐标变量「${bound}」`)
 }
@@ -1565,7 +1799,7 @@ function snapshotOf(): Snapshot {
   const ns = nodes.value.map((n: any) => ({
     id: n.id,
     type: n.type ?? 'step',
-    position: { x: Math.round(n.position?.x ?? 0), y: Math.round(n.position?.y ?? 0) },
+    position: { x: n.position?.x ?? 0, y: n.position?.y ?? 0 },
     data: cloneData(n.data),
   }))
   const es = edges.value.map((e: any) => ({
@@ -1808,15 +2042,23 @@ async function testMatch() {
   }
   try {
     const win = boundWindow.value?.hwnd ?? null
-    const r = await engine.match(node.data.params[key], node.data.params.threshold, win)
-    if (r.found) {
-      message.success(`找到目标：(${r.x}, ${r.y})，相似度 ${(r.score * 100).toFixed(1)}%`)
-      if (r.annotated) {
-        matchImage.value = r.annotated
-        matchVisible.value = true
-      }
+    const params = node.data.params
+    // 等待图片节点固定使用自动范围；找图节点可显式指定主屏幕或绑定窗口。
+    const scope = node.data.nodeType === 'find_image' ? (params.scope || 'auto') : 'auto'
+    const threshold = Number(params.threshold ?? 0.85)
+    if (!Number.isFinite(threshold)) {
+      message.warning('阈值使用变量时，请运行流程查看使用实际变量值的匹配结果。')
+      return
+    }
+    const r = await engine.match(params[key], threshold, win, scope)
+    const score = (r.score * 100).toFixed(1) + '%'
+    matchResult.value = r.found ? `找到目标 (${r.x}, ${r.y})，相似度 ${score}` : `未找到目标，最佳相似度 ${score}`
+    matchDetails.value = r.details ?? null
+    if (r.annotated) {
+      matchImage.value = r.annotated
+      matchVisible.value = true
     } else {
-      message.warning(`未找到（最高相似度 ${(r.score * 100).toFixed(1)}%）`)
+      message.info(matchResult.value)
     }
   } catch (e: any) {
     message.error('测试识别失败：' + e.message)
@@ -2341,29 +2583,45 @@ function runPayload() {
 }
 
 /** 运行前的静态防环检查（第二道防线；第一道在添加调用关系时）。 */
-function checkCycles(): boolean {
+function cycleRunError(): string {
   const graph = buildGraph({ nodes: nodes.value }, root.value?.scripts || {}, true)
   const cycle = findAnyCycle(graph)
-  if (!cycle) return true
+  if (!cycle) return ''
   const t = tab.value
   const reg = t ? docs.getRoot(t.rootId)?.scripts || {} : {}
   const names = new Map(Object.values(normalizeScripts(reg)).map((s) => [s.id, s.name] as const))
-  message.error(
-    `检测到脚本循环调用，已拒绝运行：\n${chainText(cycle, (id) => names.get(id) || id)}\n请先修改脚本调用关系。`,
-    { duration: 12000 },
-  )
-  return false
+  return `检测到脚本循环调用，已拒绝运行：\n${chainText(cycle, (id) => names.get(id) || id)}\n请先修改脚本调用关系。`
 }
 
-async function run() {
-  if (nodes.value.length === 0) {
-    message.warning('请先添加节点')
+function hasMissingDraftParameters(graphNodes: any[]): boolean {
+  return graphNodes.some(node => {
+    const type = node.data?.nodeType || node.type
+    const p = node.data?.params || node.params || {}
+    if (type === GROUP_TYPE && Array.isArray(p.nodes)) return hasMissingDraftParameters(p.nodes)
+    return (type === 'find_image' && !p.template)
+      || (type === 'mouse' && !p.point_var && (p.x == null || p.y == null))
+  })
+}
+
+function aiRunBlockReason(): string {
+  if (aiPreview.value) return '请先在 AI 助手中点击「应用到新脚本」，或返回工程画布后再运行'
+  if (root.value?.fromAiDraft && hasMissingDraftParameters(nodes.value)) return '请先补齐草稿中的识图模板或点击坐标'
+  return ''
+}
+
+async function run(requestId?: string) {
+  const warning = aiRunBlockReason() || (nodes.value.length ? '' : '请先添加节点')
+  const cycle = warning ? '' : cycleRunError()
+  if (warning || cycle) {
+    if (warning) message.warning(warning)
+    else message.error(cycle, { duration: 12000 })
+    if (requestId) await engine.declineRun(requestId, warning || cycle).catch(() => {})
     return
   }
-  if (!checkCycles()) return
   project.clearLogs()
   try {
-    await engine.run(runPayload())
+    const result = await engine.run(runPayload(), requestId)
+    if (!result.ok) return
     project.running = true
     if (isSub.value) {
       project.addLog({
@@ -2373,7 +2631,9 @@ async function run() {
       })
     }
   } catch (e: any) {
-    message.error('启动失败：' + e.message)
+    const reason = '启动失败：' + e.message
+    message.error(reason)
+    if (requestId) await engine.declineRun(requestId, reason).catch(() => {})
   }
 }
 
@@ -2400,15 +2660,6 @@ async function togglePause() {
   }
 }
 
-// 引擎侧的「启动」请求。
-// 新版引擎把启停方向的决定权收回自己手里（它才知道 executor 的真实状态）：
-// 要停止就直接在引擎侧停掉，要启动才发这条请求——因为只有页面知道画布上最新的流程。
-// 所以这里不再自行判断方向，避免两边 running 有偏差时点「停止」反而又启动一次。
-function requestRun() {
-  if (project.running) return
-  run()
-}
-
 // ---------- 新建脚本 ----------
 // 「新建」= 开一个新的空白标签；但当前标签**本来就是干净的空白脚本**时不再重复开一个，
 // 否则连点几次就会攒出一排一模一样的空白页。
@@ -2432,23 +2683,13 @@ function onRecorded(events: any[]) {
     message.warning('录制内容为空')
     return
   }
-  const id = `n${++nodeSeq}`
-  let pos = { x: 60, y: 80 }
-  if (vf && typeof vf.screenToFlowCoordinate === 'function') {
-    try {
-      const p = vf.screenToFlowCoordinate({ x: mousePos.value.x, y: mousePos.value.y })
-      if (p) pos = { x: Math.round(p.x), y: Math.round(p.y) }
-    } catch {
-      /* ignore */
-    }
-  }
-  nodes.value.push({
+  const id = nextNodeId()
+  appendCanvasNodes([{
     id,
     type: 'step',
-    position: pos,
+    position: {x: 0, y: 0},
     data: { nodeType: 'record', label: '键鼠录制', params: mergeWithDefaults('record', { events, speed: 1.0 }), once: false },
-  } as any)
-  selectedId.value = id
+  }], edges.value, [id])
   message.success(
     `已录制 ${events.length} 个事件，并生成一个录制节点（可点顶栏「拆分节点」继续编辑）`,
     { duration: 6000 },
@@ -2545,7 +2786,13 @@ let lastSyncedJson = ''
  */
 function loadFlowToEngine(force = false) {
   if (!props.active) return
-  const payload = runPayload()
+  const reason = aiRunBlockReason()
+  const rootId = tab.value?.rootId || ''
+  const payload = reason
+    ? {name:flowName.value,repeat:repeat.value,nodes:[],edges:[],run_block_reason:reason,
+       client_doc_id:rootId,repeat_revision:eng.repeatRevisions[rootId] || 0,
+       repeat_epoch:eng.repeatEpoch}
+    : runPayload()
   // 指纹未变化则跳过，避免每秒全量同步空打引擎
   const json = JSON.stringify(payload)
   if (!force && json === lastSyncedJson) return
@@ -2562,6 +2809,7 @@ function resyncFlow() {
 }
 
 // 流程变化时同步到引擎，供快捷键 alt+f1 启停（直接用 refs 监听 + 短防抖）
+watch(() => !!aiPreview.value, () => loadFlowToEngine(true))
 watch(
   [nodes, edges, flowName, repeat, boundWindow, variables],
   () => {
@@ -2577,7 +2825,7 @@ let stateTimer: ReturnType<typeof setInterval> | null = null
 /** 把引擎广播来的页面事件接到本编辑器上。 */
 function bindEngineHandlers() {
   eng.setHandlers({
-    onRunRequest: requestRun,
+    onRunRequest: run,
     onPicked,
     onRecorded,
     onRepeat: (v) => {
@@ -2593,6 +2841,9 @@ function initFromStore() {
   const r = root.value
   if (!t || !r) return
   const flow = flowOfRoot()
+  draggedPositions.clear()
+  pendingEdge.value = null
+  edgeMenu.value = null
   nodes.value = flow.nodes
   edges.value = flow.edges
   flowName.value = flow.name
@@ -2663,6 +2914,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   if (syncTimer) clearInterval(syncTimer)
   if (stateTimer) clearInterval(stateTimer)
+  if (loadTimer) clearTimeout(loadTimer)
   if (histTimer) clearTimeout(histTimer)
   window.removeEventListener('keydown', onHistoryKey)
 })
@@ -2704,7 +2956,7 @@ onBeforeUnmount(() => {
         size="small"
         style="width: 122px"
       />
-      <n-button v-if="!project.running" type="primary" @click="run"><AppIcon name="play" /> 运行</n-button>
+      <n-button v-if="!project.running" :disabled="!!aiPreview" type="primary" @click="run()"><AppIcon name="play" /> 运行</n-button>
       <template v-else>
         <n-button :type="project.paused ? 'warning' : 'default'" @click="togglePause">
           <AppIcon :name="project.paused ? 'play' : 'pause'" /> {{ project.paused ? '继续' : '暂停' }}
@@ -2770,9 +3022,14 @@ onBeforeUnmount(() => {
     </div>
 
     <DockWorkspace>
+      <template #ai>
+        <AiAssistant :can-attach="!!(selIds.length || selectedId)" :can-attach-recording="selectedNode?.data.nodeType==='record'"
+          :template-count="eng.templates.length" :connected="eng.connected" @settings="aiSettingsEmit('aiSettings')"
+          @attach="attachAiSelection" @recording="attachAiRecording" @templates="attachAiTemplates" @apply="applyAiDraft" />
+      </template>
       <template #palette><aside class="palette">
 
-        <button v-if="simpleMode" class="new-timeline-segment" type="button" :disabled="project.running" @click="addSimpleJudge">找图判断（是 / 否）</button>
+        <button v-if="simpleMode" class="new-timeline-segment" type="button" :disabled="project.running" @click="addStep('find_image', false, 'image_judge')">找图判断（是 / 否）</button>
         <!-- 六大类：上方切换类目，下方列出该类目的节点。
              类目按钮在选中时用该类颜色描边，和画布上节点的配色一一对应。 -->
         <div v-if="!simpleMode" class="cat-tabs">
@@ -2808,7 +3065,23 @@ onBeforeUnmount(() => {
         </n-tooltip>
 
 <div v-if="pendingEdge" class="insert-hint">选择要插入连线的节点<button @click="pendingEdge=null">取消</button></div></aside></template>
-      <template #flow><section
+      <template #flow>
+      <section v-if="aiPreview" class="canvas ai-canvas" aria-label="AI 草稿画布">
+        <div class="ai-canvas-banner">
+          <span>AI 草稿预览<template v-if="aiPreview.revision"> · 第 {{ aiPreview.revision }} 批</template></span>
+          <button type="button" @click="ai.view=false">返回工程</button>
+        </div>
+        <VueFlow v-if="previewGraph.nodes.length" :key="'ai-'+aiPreview.id"
+          :nodes="previewGraph.nodes" :edges="previewGraph.edges" :node-types="nodeTypes"
+          :nodes-draggable="false" :nodes-connectable="false" :elements-selectable="false"
+          :min-zoom="0.02" :max-zoom="2" :fit-view-on-init="true" :delete-key-code="null" @pane-ready="fitAiView">
+          <Background :gap="18" />
+        </VueFlow>
+        <div v-else class="canvas-empty">等待第一批可预览的节点…</div>
+      </section>
+      <section
+        ref="canvasElement"
+        v-show="!aiPreview"
 
         class="canvas"
         @mousemove="onCanvasMove"
@@ -2817,8 +3090,8 @@ onBeforeUnmount(() => {
       >
         <VueFlow
           :key="simpleMode ? 'simple' : 'expert'"
-          v-model:nodes="canvasNodes"
-          v-model:edges="canvasEdges"
+          :nodes="displayGraph.nodes"
+          :edges="canvasEdges"
           :node-types="nodeTypes"
           :edge-types="edgeTypes"
           :edges-updatable="!project.running"
@@ -2833,6 +3106,8 @@ onBeforeUnmount(() => {
           :pan-on-drag="[2]"
           :selection-key-code="true"
           multi-selection-key-code="Control"
+          @nodes-change="onCanvasNodesChange"
+          @edges-change="onCanvasEdgesChange"
           @connect="onConnect"
           @edge-update="onEdgeUpdate"
           @node-click="onNodeClick"
@@ -2860,11 +3135,17 @@ onBeforeUnmount(() => {
           <button class="ctl" @click="pan(-120, 0)"><AppIcon name="right" /></button>
           <button class="ctl" @click="pan(0, 120)"><AppIcon name="up" /></button>
           <button class="ctl" @click="pan(0, -120)"><AppIcon name="down" /></button>
+          <button class="ctl arrange-ctl" type="button" :disabled="!nodes.length" @click="arrangeCanvas">
+            <AppIcon name="workflow" /> 整理画布
+          </button>
         </div>
       </section></template>
       <template #timeline><section class="timeline-dock" aria-label="时间轴编辑区">
+        <InputTimelinePanel v-if="aiPreview?.flow"
+          :key="'ai-'+aiPreview.id" :show="active && dock.panels.some(p=>p.id==='timeline'&&p.open)"
+          :project="aiPreview.flow" :project-id="'ai-'+aiPreview.id" :edit-section="emptyAiTimeline" preview-only />
         <InputTimelinePanel
-          :show="active && dock.panels.some(p=>p.id==='timeline'&&p.open)"
+          v-show="!aiPreview?.flow" :show="active && !aiPreview?.flow && dock.panels.some(p=>p.id==='timeline'&&p.open)"
           :project="searchData"
           :project-id="tab?.rootId || ''"
           :timed="focusedFork?.data.params.timing==='absolute'"
@@ -3074,7 +3355,7 @@ onBeforeUnmount(() => {
                   <n-button size="tiny" type="error" @click="doDeleteTemplate">删除</n-button>
                 </div>
               </div>
-              <div class="field">
+              <div v-if="selectedNode.data.nodeType !== 'region_analysis'" class="field">
                 <n-button size="small" block @click="testMatch">测试识别</n-button>
               </div>
             </template>
@@ -3285,7 +3566,7 @@ onBeforeUnmount(() => {
           </template>
           </div>
         </template>
-      <template #logs><div class="workspace-logs"><div class="log-tools"><button @click="project.clearLogs()">清空</button><span>{{project.logs.length}} 条记录</span></div><div class="log-body"><div v-for="(l,i) in project.logs" :key="i" class="log-line" :class="l.level"><span>{{new Date(l.ts*1000).toLocaleTimeString()}}</span><strong>{{l.level}}</strong><span>{{l.message}}</span></div></div></div></template>
+      <template #logs><div class="workspace-logs"><div class="log-tools"><button @click="project.clearLogs()">清空</button><button @click="runHistoryVisible = true">运行记录 / 导出</button><span>{{project.logs.length}} 条记录</span></div><div class="log-body"><div v-for="(l,i) in project.logs" :key="i" class="log-line" :class="l.level"><span>{{new Date(l.ts*1000).toLocaleTimeString()}}</span><strong>{{l.level}}</strong><span>{{l.message}}</span></div></div></div></template>
     </DockWorkspace>
 <div v-if="ctxMenu" ref="ctxEl" class="ctx-menu" :style="ctxStyle" @contextmenu.prevent>
         <template v-if="ctxMenu.onNode">
@@ -3368,8 +3649,15 @@ onBeforeUnmount(() => {
     </n-modal>
 
     <n-modal v-model:show="matchVisible" preset="card" title="识别结果" style="width: min(760px, 92vw)">
-      <img :src="matchImage" alt="match result" style="max-width: 100%; border-radius: 8px" />
+      <p>{{ matchResult }}</p>
+      <p v-if="matchDetails">
+        {{ matchDetails.source === 'window' ? '桌面上的绑定窗口区域' : '主屏幕' }}
+        {{ matchDetails.frame.join('×') }} · DPI {{ matchDetails.dpi ?? '未知' }}
+        · 阈值 {{ matchDetails.threshold }} · 模板缩放 ×{{ matchDetails.scale }}
+      </p>
+      <img :src="matchImage" alt="节点实际搜索的画面" style="max-width: 100%; border-radius: 8px" />
     </n-modal>
+    <RunHistory v-model:show="runHistoryVisible" />
 
     <!-- 子脚本挑选：选已有的 / 新建空白的 / 从文件导入 -->
     <ScriptPickerModal
@@ -3585,6 +3873,11 @@ onBeforeUnmount(() => {
   position: relative;
   min-width: 0;
 }
+.ai-canvas { isolation:isolate }
+.ai-canvas-banner { position:absolute;top:10px;left:10px;right:10px;z-index:4;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 9px;background:var(--bg-panel);border:1px solid var(--border);border-radius:8px;color:var(--accent);font-size:12px }
+.ai-canvas-banner button { color:inherit;cursor:pointer;background:none;border:none;font:inherit }
+.ai-canvas :deep(.ai-node-changed .step-node) { box-shadow:0 0 0 2px var(--accent); }
+.ai-canvas :deep(.ai-node-warning .step-node) { border-color:var(--warn); }
 .canvas-empty {
   position: absolute;
   inset: 0;
@@ -3627,6 +3920,17 @@ onBeforeUnmount(() => {
 .ctl:hover {
   background: var(--ctl-hover);
   border-color: var(--border);
+}
+.arrange-ctl {
+  display: flex;
+  gap: 5px;
+  width: auto;
+  padding: 0 8px;
+  white-space: nowrap;
+}
+.arrange-ctl:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 .ctl svg {
   width: 16px;

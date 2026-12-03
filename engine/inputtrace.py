@@ -12,6 +12,14 @@ MAX_EVENTS = 20000
 _context = ContextVar('input_trace_context', default=None)
 
 
+def _foreground():
+    from ctypes import windll, wintypes
+
+    fn = windll.user32.GetForegroundWindow
+    fn.restype = wintypes.HWND
+    return int(fn() or 0)
+
+
 class InputTrace:
     def __init__(self, name: str = '', project_id: str = '', pause_clock=None) -> None:
         self.run_id = uuid.uuid4().hex
@@ -22,6 +30,7 @@ class InputTrace:
         self._pause_base = self._pause_clock()
         self._elapsed = None
         self._seq = 0
+        self.unfocused_key_downs = 0
         self._events = deque(maxlen=MAX_EVENTS)
         self._lock = threading.Lock()
 
@@ -29,6 +38,8 @@ class InputTrace:
         with self._lock:
             if self._elapsed is not None:
                 return
+            if kind == 'down' and data.get('device') == 'key' and data.get('target_focused') is False:
+                self.unfocused_key_downs += 1
             self._seq += 1
             self._events.append({
                 **location, **data, 'kind': kind, 'seq': self._seq,
@@ -80,6 +91,14 @@ def emit(kind: str, *, origin: dict | None = None, **data) -> None:
         where = location()
         if not where.get('node_id') and origin:
             where = origin
+        if kind in ('down', 'up', 'post_click', 'input_error', 'text'):
+            try:
+                foreground = _foreground()
+                target = where.get('target_window')
+                data['foreground_window'] = foreground
+                data['target_focused'] = foreground == target if target else None
+            except (AttributeError, ImportError, OSError):
+                pass
         recorder.record(kind, where, data)
     except Exception:
         pass  # 观测不能改变输入成功/失败与执行顺序。

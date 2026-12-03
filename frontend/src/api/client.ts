@@ -9,6 +9,29 @@ export interface HotkeyBinding {
   enabled: boolean
 }
 
+export interface DiagnosticSettings {
+  close_action: 'tray' | 'exit'
+  capture_failure_frames: boolean
+}
+
+export interface MatchDetails {
+  source: 'window' | 'screen'
+  frame: [number, number]
+  dpi: number | null
+  threshold: number
+  scale: number
+}
+
+export interface RunSummary {
+  run_id: string
+  name: string
+  started_at: number
+  status: string
+  errors: number
+  version: string
+  has_frames: boolean
+}
+
 const ENGINE_PORT = '8765'
 // 打包后前端由引擎同源提供（端口=8765）时用相对路径；开发时（vite 1420）指向引擎端口
 const BASE = window.location.port === ENGINE_PORT ? '' : `http://127.0.0.1:${ENGINE_PORT}`
@@ -34,7 +57,7 @@ function authHeaders(extra?: Record<string, string>): Record<string, string> {
 }
 
 // 把 FastAPI 的 {"detail": "..."} 错误体解析成可读消息，不再向用户展示原始 JSON
-async function toError(r: Response): Promise<Error> {
+export async function toError(r: Response): Promise<Error> {
   const text = await r.text()
   try {
     const j = JSON.parse(text)
@@ -59,6 +82,12 @@ export async function apiPost<T = any>(path: string, body?: unknown): Promise<T>
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: body === undefined ? undefined : JSON.stringify(body),
   })
+  if (!r.ok) throw await toError(r)
+  return r.json()
+}
+
+export async function apiDelete<T = any>(path: string): Promise<T> {
+  const r = await fetch(BASE + path, { method:'DELETE', headers:authHeaders() })
   if (!r.ok) throw await toError(r)
   return r.json()
 }
@@ -101,7 +130,7 @@ export const engine = {
   openExternal: (url: string) => apiPost<{ ok: boolean }>('/open_external', { url }),
   listWindows: () => apiGet<{ windows: WindowInfo[] }>('/windows/list'),
   screenshot: (win?: number | null) =>
-    apiGet<{ image: string; width: number; height: number }>(
+    apiGet<{ image: string; width: number; height: number; dpi?: number | null }>(
       `/screen/screenshot${win ? `?window=${win}` : ''}`,
     ),
   listTemplates: () => apiGet<{ templates: { id: string; file: string }[] }>('/vision/templates'),
@@ -111,10 +140,10 @@ export const engine = {
   deleteTemplate: (id: string) => apiPost('/vision/template/delete', { id }),
   captureTemplate: (image: string, name?: string, meta?: Record<string, unknown>) =>
     apiPost<{ id: string }>('/vision/capture_template', { image, name, meta }),
-  match: (template: string, threshold: number, win?: number | null) =>
-    apiPost<{ found: boolean; x: number; y: number; score: number; scale?: number; annotated?: string }>(
+  match: (template: string, threshold: number, win?: number | null, scope?: 'auto' | 'window' | 'screen') =>
+    apiPost<{ found: boolean; x: number; y: number; score: number; scale?: number; annotated?: string; details?: MatchDetails }>(
       '/vision/match',
-      { template, threshold, window: win },
+      { template, threshold, window: win, scope },
     ),
   click: (x: number, y: number, button = 'left', clicks = 1, _mode = 'real', win?: number | null) =>
     apiPost('/input/click', { x, y, button, clicks, window: win }),
@@ -122,7 +151,8 @@ export const engine = {
     apiPost('/input/key', { key, window: win }),
   text: (text: string, _mode = 'real', win?: number | null) =>
     apiPost('/input/text', { text, window: win }),
-  run: (flow: unknown) => apiPost('/run', { flow }),
+  run: (flow: unknown, requestId?: string) => apiPost<{ ok: boolean }>('/run', { flow, request_id: requestId }),
+  declineRun: (requestId: string, reason: string) => apiPost('/run/decline', { request_id: requestId, reason }),
   loadFlow: (flow: unknown) => apiPost('/flow/load', { flow }),
   stop: () => apiPost<{ ok: boolean; running: boolean; paused: boolean }>('/run/stop'),
   pause: () => apiPost<{ ok: boolean; running: boolean; paused: boolean }>('/run/pause'),
@@ -130,6 +160,16 @@ export const engine = {
   runState: () => apiGet<{ running: boolean; paused: boolean; repeat_state?:{doc_id:string;value:number;revision:number} }>('/run/state'),
   inputSettings: () => apiGet<{background_click:boolean}>('/config/input'),
   setInputSettings: (background_click:boolean) => apiPost<{background_click:boolean}>('/config/input', {background_click}),
+  diagnosticSettings: () => apiGet<DiagnosticSettings>('/config/diagnostics'),
+  setDiagnosticSettings: (settings: Partial<DiagnosticSettings>) =>
+    apiPost<DiagnosticSettings>('/config/diagnostics', settings),
+  runHistory: () => apiGet<{ runs: RunSummary[] }>('/run/history'),
+  async exportRun(runId: string, includeFrames: boolean) {
+    const path = `/run/history/${encodeURIComponent(runId)}/export?include_frames=${includeFrames}`
+    const response = await fetch(BASE + path, { headers: authHeaders() })
+    if (!response.ok) throw await toError(response)
+    return response.blob()
+  },
   timeline: (runId = '', afterSeq = 0) => apiGet<InputTraceSnapshot>(`/run/timeline?run_id=${encodeURIComponent(runId)}&after_seq=${afterSeq}`),
   overlayState: () =>
     apiGet<{

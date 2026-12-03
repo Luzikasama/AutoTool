@@ -18,7 +18,7 @@ import AppIcon from '../components/AppIcon.vue'
  * 标签栏（`.tabstrip`）不在本组件里直接渲染位置，而是作为 `#tabs` 插槽交给各 pane，
  * 由 pane 放在自己的「新建 / 加载 / 保存」行下面 —— 标签属于那个编辑器，位置就该由它决定。
  */
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { NButton, useDialog, useMessage } from 'naive-ui'
 import EditorPane from './EditorPane.vue'
 import SettingsModal from '../components/SettingsModal.vue'
@@ -27,20 +27,35 @@ import { useDocsStore, type DocMeta } from '../stores/docs'
 import { useEngineStore } from '../stores/engine'
 import {useWorkspaceStore,PANEL_TITLES} from '../stores/workspace'
 import {useUiStore} from '../stores/ui'
+import {useAiStore} from '../stores/ai'
 
 const docs = useDocsStore()
 const eng = useEngineStore()
 const dock=useWorkspaceStore(),ui=useUiStore()
+const ai=useAiStore()
 const windowMenu=ref<HTMLDetailsElement|null>(null)
-function openPanel(id:string){dock.open(id);if(windowMenu.value)windowMenu.value.open=false}
+function openPanel(id:string){
+  if (id === 'ai' && dock.panels.some(p => p.id === id && p.open)) dock.close(id)
+  else dock.open(id)
+  if(windowMenu.value)windowMenu.value.open=false
+}
 const dialog = useDialog()
 const message = useMessage()
 
 const settingsVisible = ref(false)
+const settingsTab = ref<'general' | 'ai'>('general')
+function openSettings(tab: 'general' | 'ai' = 'general') {
+  settingsTab.value = tab
+  settingsVisible.value = true
+}
+watch(() => dock.panels.some(p => p.id === 'ai' && p.open), open => ai.panelOpen(open))
 
 // ---------- 标签 ----------
 const tabs = computed(() => docs.tabs)
 const activeId = computed(() => docs.activeId)
+watch(() => tabs.value.some(tab => tab.dirty), (dirty) => {
+  document.title = dirty ? 'AutoTool · 未保存' : 'AutoTool'
+}, { immediate: true })
 
 /** 标签图标：根脚本=文档、子脚本=包裹、组合节点=拼图（组合节点的编辑标签） */
 function tabIcon(t: DocMeta) {
@@ -167,12 +182,15 @@ onMounted(() => {
   eng.refreshTemplates(true)
   eng.refreshWindows(true)
   eng.syncOverlay()
+  ai.start()
+  ai.panelOpen(dock.panels.some(p => p.id === 'ai' && p.open))
   window.addEventListener('pagehide', onPageHide)
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('pagehide', onPageHide)
   eng.stop()
+  ai.destroy()
 })
 </script>
 
@@ -187,6 +205,7 @@ onBeforeUnmount(() => {
         :key="t.id"
         :doc-id="t.id"
         :active="t.id === activeId"
+        @ai-settings="openSettings('ai')"
       >
         <template #tabs>
           <div class="tabstrip">
@@ -224,14 +243,14 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="bottombar">
-      <button class="bb-gear" type="button" aria-label="设置" @click="settingsVisible=true"><AppIcon name="settings" /></button>
+      <button class="bb-gear" type="button" aria-label="设置" @click="openSettings()"><AppIcon name="settings" /></button>
       <span class="app-status">AutoTool[{{ui.editorMode==='simple'?'简易模式':'专家模式'}}]</span>
       <div class="spacer" />
       <details ref="windowMenu" class="window-menu"><summary>窗口</summary><div class="window-items"><button v-for="(title,id) in PANEL_TITLES" :key="id" :data-open-panel="id" @click="openPanel(String(id))">{{title}}<span v-if="dock.panels.some(p=>p.id===id&&p.open)">✓</span></button><hr><button @click="dock.reset();windowMenu!.open=false">重置工作区</button></div></details>
       <button class="bb-btn" type="button" aria-label="运行悬浮框" :class="{on:eng.overlayEnabled}" :disabled="!eng.overlayAvailable" @click="toggleOverlay"><AppIcon name="window" /></button>
     </div>
 
-    <SettingsModal v-model:show="settingsVisible" />
+    <SettingsModal v-model:show="settingsVisible" :initial-tab="settingsTab" />
 
     <!-- 只允许一个编辑器窗口：本页被引擎拒绝时给出明确说明，并后台重试（刷新页面能自动接管） -->
     <div v-if="eng.busy" class="busy-mask">

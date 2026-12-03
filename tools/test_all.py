@@ -1,7 +1,7 @@
 """统一检查入口：一次跑完引擎侧的全部断言测试。
 
 跑法：
-    python tools/test_all.py          # 引擎侧九组
+    python tools/test_all.py          # 引擎侧全部回归
     python tools/test_all.py --ui     # 再加界面回归（需要先构建前端，使用假引擎与无头浏览器）
 
 为什么要这个：测试以前各跑各的，很容易只跑一个就宣布"全过了"。
@@ -29,6 +29,8 @@ CASES = [
     ("平面分叉与汇合", TOOLS / "test_flat_graph.py", 60),
     ("坐标变量与引用", TOOLS / "test_point_variables.py", 60),
     ("后台点击、统一时序与轮数同步", TOOLS / "test_editor_032.py", 60),
+    ("分辨率适配与诊断记录", TOOLS / "test_release_033.py", 60),
+    ("AI 生成、草稿验证和 MCP", TOOLS / "test_ai_040.py", 60),
 ]
 
 
@@ -76,12 +78,22 @@ def main() -> int:
     with_ui = "--ui" in sys.argv
     print(f"检查入口：{ROOT}")
     failed: list[str] = []
-    for label, script, timeout in CASES:
-        print(f"\n== {label} ==")
-        ok, info = run_one(label, script, timeout)
-        print(("  ok   " if ok else "  FAIL ") + script.name + "  " + info)
-        if not ok:
-            failed.append(label)
+    from tempfile import TemporaryDirectory
+    with TemporaryDirectory(prefix='autotool-tests-') as appdata:
+        old = os.environ.get('APPDATA')
+        os.environ['APPDATA'] = appdata
+        try:
+            for label, script, timeout in CASES:
+                print(f"\n== {label} ==")
+                ok, info = run_one(label, script, timeout)
+                print(("  ok   " if ok else "  FAIL ") + script.name + "  " + info)
+                if not ok:
+                    failed.append(label)
+        finally:
+            if old is None:
+                os.environ.pop('APPDATA', None)
+            else:
+                os.environ['APPDATA'] = old
     if with_ui:
         print("\n== 界面回归 ==")
         ok, info = run_ui_regression()

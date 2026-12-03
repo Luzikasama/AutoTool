@@ -26,6 +26,7 @@ from pathlib import Path
 
 import inputctl
 import vision
+import inputtrace
 import window as winmod
 from runvars import VarScope, coerce, eval_conditions, eval_expr, interpolate, resolve, to_number
 
@@ -258,7 +259,7 @@ async def text_input(ex, p) -> None:
                 return
             await asyncio.to_thread(inputctl.type_text, ch, ex.input_mode, ex.window_hwnd)
             await ex.sleep(interval / 1000.0)
-    await ex.log('debug', f'已输入文本 {text[:20]!r}{"…" if len(text) > 20 else ""}')
+    await ex.log('debug', f'已输入 {len(text)} 个字符')
 
 
 async def clipboard(ex, p) -> None:
@@ -326,23 +327,33 @@ async def find_image(ex, p) -> None:
     timeout_ms = max(0, _int(p.get('timeout_ms'), scope, 5000))
     scope_mode = str(p.get('scope') or 'auto')
     started, paused_base = time.monotonic(), ex._pause_total_ms()
+    best = None
+    best_score = -1.0
+    best_frame = None
+    attempts = 0
 
     while not ex.stopped:
         await ex.wait_if_paused()
         if ex.stopped:
             break
         try:
-            frame, ox, oy = await asyncio.to_thread(ex.grab, scope_mode)
+            frame, ox, oy, capture = await asyncio.to_thread(ex.match_capture, scope_mode)
         except Exception as e:
             await ex.log('error', f'图像识别：截图失败（{e}）')
             fail('截图失败')
             return
         found, mx, my, score, scale = await asyncio.to_thread(
-            vision.match_template_auto, frame, template, meta, threshold
+            vision.match_template_auto, frame, template, meta, threshold, capture
         )
         await ex.wait_if_paused()
         if ex.stopped:
             break
+        attempts += 1
+        if score > best_score:
+            best_score = score
+            best = vision.match_details(frame, template, meta, capture, threshold, score, scale, scope_mode, (ox, oy))
+            if ex.report and ex.report.capture_frames:
+                best_frame = frame
         if found:
             sx, sy = mx + ox, my + oy
             if key_point:
@@ -360,7 +371,16 @@ async def find_image(ex, p) -> None:
             await ex.log('info', f'图像识别：找到「{tpl_id}」位置 ({sx}, {sy})，相似度 {score:.3f}{extra}')
             return
         if ex._active_ms(started, paused_base) >= timeout_ms:
-            await ex.log('info', f'图像识别：超时未找到「{tpl_id}」（最高相似度 {score:.3f}）')
+            if ex.report:
+                where = inputtrace.location()
+                entry = {**best, 'template': tpl_id, 'attempts': attempts,
+                         'node_id': where.get('node_id'), 'track': where.get('track_label'),
+                         'elapsed_ms': round(ex._active_ms(started, paused_base))}
+                await ex.report.note_vision(entry, best_frame)
+            w, h = best['frame']
+            await ex.log('info', f'图像识别：超时未找到「{tpl_id}」（全程最高 {best["score"]:.3f} / 阈值 {threshold:.3f}，'
+                         f'{"窗口区域" if best["source"] == "window" else "主屏幕"} {w}×{h}，'
+                         f'DPI {best["dpi"] or "未知"}，模板缩放 ×{best["scale"]:.3f}，{attempts} 帧）')
             fail('未找到')
             return
         await ex.sleep(0.2)
@@ -381,6 +401,9 @@ async def ocr(ex, p) -> None:
             frame, ox, oy = await asyncio.to_thread(ex.grab, source)
     except Exception as e:
         await ex.log('error', f'文字识别：截图失败（{e}）')
+        ex.last_message = '文字识别截图失败'
+        if key_text:
+            ex.vars.set(key_text, '')
         if key_found:
             ex.vars.set(key_found, 'no')
         return
@@ -388,7 +411,11 @@ async def ocr(ex, p) -> None:
     try:
         items = await asyncio.to_thread(vision.ocr_frame, frame)
     except Exception as e:
-        await ex.log('error', f'文字识别失败：{e}')
+        unavailable = isinstance(e, vision.OcrUnavailableError)
+        await ex.log('error', str(e) if unavailable else f'文字识别处理失败：{e}')
+        ex.last_message = 'OCR 引擎不可用' if unavailable else '文字识别处理失败'
+        if key_text:
+            ex.vars.set(key_text, '')
         if key_found:
             ex.vars.set(key_found, 'no')
         return
@@ -400,8 +427,7 @@ async def ocr(ex, p) -> None:
     if key_found:
         ex.vars.set(key_found, 'yes' if items else 'no')
     ex.last_message = f'识别到 {len(items)} 段文字'
-    preview = text.replace('\n', ' / ')[:60]
-    await ex.log('info', f'文字识别：{len(items)} 段 · {preview!r}' if items else '文字识别：区域内没有文字')
+    await ex.log('info', f'文字识别：识别到 {len(items)} 段' if items else '文字识别：区域内没有文字')
 
 
 async def color_check(ex, p) -> None:
@@ -625,8 +651,8 @@ async def wait(ex, p) -> None:
                 ex.vars.set('wait_hwnd', found['hwnd'])
             return bool(found), ''
         if mode == 'image':
-            frame, _ox, _oy = ex.grab('auto')
-            found, mx, my, score, _s = vision.match_template_auto(frame, template, meta, _num(p.get('threshold'), scope, 0.85))
+            frame, _ox, _oy, capture = ex.match_capture('auto')
+            found, mx, my, score, _s = vision.match_template_auto(frame, template, meta, _num(p.get('threshold'), scope, 0.85), capture)
             return found, f'{score:.3f}'
         if mode == 'color':
             region = p.get('region') if isinstance(p.get('region'), dict) else None

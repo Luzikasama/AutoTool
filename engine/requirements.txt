@@ -12,3 +12,5 @@ opencv-python
 numpy
 pywin32
 rapidocr_onnxruntime
+mcp>=2.3,<3
+httpx2>=2.16,<3

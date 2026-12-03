@@ -36,10 +36,10 @@ class TraceTests(unittest.TestCase):
             inputctl.release_all()
         trace.finish()
         snapshot = trace.snapshot()
-        self.assertEqual([e['kind'] for e in snapshot['events']], ['down', 'up'])
-        self.assertEqual(snapshot['events'][1]['node_id'], 'k1')
-        self.assertEqual(snapshot['events'][1]['group_path'], ['g1'])
-        self.assertTrue(snapshot['events'][1]['cleanup'])
+        self.assertEqual([e['kind'] for e in snapshot['events']], ['down', 'input_shared', 'up'])
+        self.assertEqual(snapshot['events'][-1]['node_id'], 'k1')
+        self.assertEqual(snapshot['events'][-1]['group_path'], ['g1'])
+        self.assertTrue(snapshot['events'][-1]['cleanup'])
         self.assertFalse(snapshot['running'])
 
     def test_failed_down_does_not_claim_success(self):
@@ -47,7 +47,21 @@ class TraceTests(unittest.TestCase):
         with inputtrace.scope(recorder=trace), patch.object(inputctl, '_key_primitives', return_value=(lambda: (_ for _ in ()).throw(OSError('test')), lambda: None)):
             with self.assertRaises(OSError):
                 inputctl.key_down('w')
-        self.assertEqual(trace.snapshot()['events'], [])
+        events = trace.snapshot()['events']
+        self.assertEqual([e['kind'] for e in events], ['input_error'])
+        self.assertEqual(events[0]['action'], 'down')
+
+    def test_focus_is_reported_without_changing_keyboard_target(self):
+        trace = inputtrace.InputTrace()
+        with inputtrace.scope(recorder=trace, target_window=42), patch.object(inputtrace, '_foreground', return_value=7):
+            inputctl.key_down('w', hwnd=42)
+            inputctl.key_up('w', hwnd=42)
+        down, up = trace.snapshot()['events']
+        self.assertEqual((down['kind'], up['kind']), ('down', 'up'))
+        self.assertFalse(down['target_focused'])
+        self.assertEqual(down['foreground_window'], 7)
+        self.assertEqual(down['mode'], 'real')
+        self.assertEqual(trace.unfocused_key_downs, 1)
 
     def test_text_only_reports_character_count(self):
         trace = inputtrace.InputTrace()

@@ -10,7 +10,7 @@ import {compareTimeline} from '../lib/timelineCompare'
 import {advancePreview,budgetPreviewSkips} from '../lib/timelinePreview'
 import {timedAction} from '../lib/timedSegment'
 type Axis={id:string;name:string;laneId?:string;trackId?:string;nodeIds?:string[];nodeCount?:number}
-const props=withDefaults(defineProps<{show:boolean;project:any;projectId:string;editSection:TimelineSection;tracks?:Axis[];selectedNodeId?:string|null;editNodes?:any[];context?:{scriptId:string;groupPath:string[];path:string};running?:boolean;parallel?:boolean;primaryTrack?:string;timed?:boolean;minimumDuration?:number;repeat?:number}>(),{tracks:()=>[],editNodes:()=>[]})
+const props=withDefaults(defineProps<{show:boolean;project:any;projectId:string;editSection:TimelineSection;tracks?:Axis[];selectedNodeId?:string|null;editNodes?:any[];context?:{scriptId:string;groupPath:string[];path:string};running?:boolean;parallel?:boolean;primaryTrack?:string;timed?:boolean;minimumDuration?:number;repeat?:number;previewOnly?:boolean}>(),{tracks:()=>[],editNodes:()=>[]})
 const emit=defineEmits<{locate:[source:TimelineSource];select:[nodeId:string];edit:[change:{nodeId:string;start:number;duration?:number;originalStart:number;source:TimelineSource;trackId?:string}];settings:[change:{primary_track:string}];viewBranches:[choices:Record<string,string>]}>()
 const dock=useWorkspaceStore(),ui=useUiStore()
 const cursor=ref(0),zoom=ref(100),snap=ref(10),speed=ref(1),playing=ref(false)
@@ -21,7 +21,7 @@ const trace=ref<InputTraceSnapshot|null>(null),traceError=ref(''),round=ref(0),f
 const expected=ref<TimelineSection[]>([]),expectedSignature=ref('')
 const drag=ref<{nodeId:string;start:number;duration:number;targetLane?:string}|null>(null)
 let frame=0,timer:ReturnType<typeof setInterval>|null=null,observer:ResizeObserver|null=null,generation=0,busy=false,cancelGesture:(()=>void)|null=null
-const section=computed(()=>props.editSection),spans=computed(()=>section.value.spans)
+const section=computed(()=>props.previewOnly ? plan.value.sections[0] || props.editSection : props.editSection),spans=computed(()=>section.value.spans)
 const duration=computed(()=>Math.max(1,section.value.duration))
 const previewSkips=computed(()=>dock.hideBudgets?budgetPreviewSkips(spans.value,duration.value):[])
 const plan=computed(()=>compileProjectTimeline(props.project,{branches:branchChoices.value}))
@@ -50,7 +50,7 @@ const held=computed(()=>[...new Set(spans.value.filter(s=>s.kind==='hold'&&s.sta
 const status=(s:TimelineSpan)=>{const first=feedback.value.get(sourceKey(s.source)),last=s.endSource?feedback.value.get(sourceKey(s.endSource)):undefined;return last?.state==='bad'?last:first}
 const budgetHidden=(s:TimelineSpan)=>dock.hideBudgets&&s.note?.includes('超时预算')
 const trackFor=(s:TimelineSpan|null)=>s?props.tracks.find(t=>t.nodeIds?.includes(s.source.nodeId)) || props.tracks.find(t=>t.trackId===s.source.trackId):undefined
-const editable=(s:TimelineSpan)=>!props.running&&s.source.scriptId===(props.context?.scriptId || '')&&props.editNodes.some(n=>n.id===s.source.nodeId)
+const editable=(s:TimelineSpan)=>!props.previewOnly&&!props.running&&s.source.scriptId===(props.context?.scriptId || '')&&props.editNodes.some(n=>n.id===s.source.nodeId)
 function canMove(s:TimelineSpan){const n=props.editNodes.find(n=>n.id===s.source.nodeId);return editable(s)&&(!s.endSource||s.endSource.nodeId===s.source.nodeId)&&!['parallel','scope','join','judge','loop','terminate'].includes(n?.data?.nodeType || n?.type)}
 function canResize(s:TimelineSpan){if(!canMove(s)||budgetHidden(s))return false;const n=props.editNodes.find(n=>n.id===s.source.nodeId);if(['delay','find_image','wait'].includes(n?.data?.nodeType || n?.type))return true;try{const a=timedAction(n),p=a.node.params;return !['down','up','wheel','double_click'].includes(p.action)&&!(p.action==='click'&&Number(p.clicks)>1)}catch{return false}}
 function barStyle(s:TimelineSpan&{slot?:number}){const active=drag.value?.nodeId===s.source.nodeId?drag.value:null,start=active?.start ?? s.start,end=active?start+active.duration:s.end;const left=Math.min(Math.max(0,start*pixels.value),plotWidth.value-8);return {left:left+'px',width:Math.min(budgetHidden(s)?8:Math.max(8,(end-start)*pixels.value),plotWidth.value-left)+'px',top:7+(s.slot || 0)*32+'px'}}
@@ -77,7 +77,7 @@ function beginSeek(e:PointerEvent){if(e.button!==0)return;e.preventDefault();can
 function seekKey(e:KeyboardEvent){if(!['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return;e.preventDefault();cursor.value=e.key==='Home'?0:e.key==='End'?duration.value:Math.max(0,Math.min(duration.value,cursor.value+(e.key==='ArrowRight'?snap.value:-snap.value)));followLive.value=false;stopPlayback();keepVisible()}
 function chooseBranch(key:string,e:Event){branchChoices.value={...branchChoices.value,[key]:(e.target as HTMLSelectElement).value};emit('viewBranches',branchChoices.value)}
 async function pollTrace(){
- if(busy||!props.show)return;busy=true;const gen=generation
+ if(busy||!props.show||props.previewOnly)return;busy=true;const gen=generation
  try{const incoming=await engine.timeline(trace.value?.run_id || '',trace.value?.last_seq || 0);if(gen!==generation||!props.show)return;if(!incoming.run_id){trace.value=null;return}
  const same=trace.value?.run_id===incoming.run_id
  if(!same){expected.value=compileProjectTimeline(props.project).sections;expectedSignature.value=currentSignature.value;round.value=0}
@@ -87,7 +87,7 @@ async function pollTrace(){
  }catch(error:any){if(gen===generation)traceError.value='运行记录连接中断'}finally{busy=false}
 }
 function clear(){cancelGesture?.();generation++;if(timer)clearInterval(timer);timer=null;observer?.disconnect();observer=null;stopPlayback()}
-watch(()=>props.show,async show=>{clear();if(!show)return;const gen=generation;await nextTick();if(!props.show||gen!==generation||!scroll.value)return;viewportWidth.value=scroll.value.clientWidth;observer=new ResizeObserver(e=>viewportWidth.value=e[0].contentRect.width);observer.observe(scroll.value);pollTrace();timer=setInterval(pollTrace,500)},{immediate:true})
+watch(()=>props.show,async show=>{clear();if(!show)return;const gen=generation;await nextTick();if(!props.show||gen!==generation||!scroll.value)return;viewportWidth.value=scroll.value.clientWidth;observer=new ResizeObserver(e=>viewportWidth.value=e[0].contentRect.width);observer.observe(scroll.value);if(!props.previewOnly){pollTrace();timer=setInterval(pollTrace,500)}},{immediate:true})
 watch(()=>props.projectId,()=>{trace.value=null;selected.value=null;cursor.value=0;expectedSignature.value='';branchChoices.value={}})
 watch(()=>props.running,value=>{cancelGesture?.();stopPlayback();if(value){followLive.value=true;cursor.value=0;expected.value=compileProjectTimeline(props.project).sections;expectedSignature.value=currentSignature.value}pollTrace()})
 watch(()=>props.selectedNodeId,id=>{selected.value=spans.value.find(s=>(s.source.nodeId===id||s.endSource?.nodeId===id)&&s.source.scriptId===(props.context?.scriptId || '')) || null;nextTick(()=>{const el=scroll.value?.querySelector<HTMLElement>(`.timeline-span[data-node-id="${CSS.escape(id || '')}"]`);el?.scrollIntoView({block:'nearest',inline:'nearest'})})})

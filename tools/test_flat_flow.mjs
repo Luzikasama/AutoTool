@@ -6,6 +6,7 @@ const {migrateScript}=loadFrontend('migrateFlow')
 const {serializeFlowGraph}=loadFrontend('serializeFlow')
 const {renameScopeVariable}=loadFrontend('variableReferences')
 const {extractFragment,materializeFragment}=loadFrontend('clipFragment')
+const {findFreeCanvasPosition,arrangeCanvasGraph}=loadFrontend('graphPresentation')
 const plain=v=>JSON.parse(JSON.stringify(v))
 const n=(id,type,params={})=>({id,type:'step',position:{x:100,y:80},data:{nodeType:type,label:type,params}})
 const e=(source,target,sourceHandle=null)=>({id:source+'-'+(sourceHandle||'')+'-'+target,source,target,sourceHandle})
@@ -73,6 +74,49 @@ test('复制完整并发区域后，分叉汇合引用与重复出口连线均�
   assert.equal(fork.data.params.join_id,join.id);assert.equal(join.data.params.fork_id,fork.id)
   assert.equal(new Set(pasted.edges.map(e=>e.id)).size,pasted.edges.length)
   assert.equal(lowerFlatGraph(pasted.nodes,pasted.edges).nodes.length,1)
+})
+test('画布优先使用视口内的空位，视口满时放到原布局下方',()=>{
+  const viewport={x:10,y:20,width:500,height:360}
+  const size={width:200,height:90}
+  const occupied=[{x:10,y:20,width:500,height:125}]
+  const original=plain(occupied)
+  assert.deepEqual(plain(findFreeCanvasPosition({x:45,y:30},size,occupied,viewport)),{x:45,y:169})
+  assert.deepEqual(plain(findFreeCanvasPosition({x:45,y:30},size,[viewport],viewport)),{x:45,y:404})
+  assert.deepEqual(occupied,original)
+})
+test('长并发片段留出整段空间，在视口边缘连续放置也不重叠',()=>{
+  const size={width:765,height:100}
+  const viewport={x:25,y:25,width:420,height:300}
+  const anchor={x:50,y:40}
+  const occupied=[]
+  for(let i=0;i<4;i++){
+    const point=plain(findFreeCanvasPosition(anchor,size,occupied,viewport))
+    assert.equal(point.x,50)
+    assert.equal(point.y,40+i*124)
+    occupied.push({...point,...size})
+  }
+})
+test('一键整理沿原有连线排列分支、汇合和独立流程，并可处理循环回边',()=>{
+  const ids=['fork','main','side','side-next','join','after','loop','body','loose']
+  const nodes=ids.map(id=>({id,width:190,height:72,ports:id==='fork'?['main','side']:[]}))
+  const edges=[
+    e('fork','side','side'),e('fork','main','main'),e('side','side-next'),
+    e('main','join'),e('side-next','join'),e('join','after'),
+    e('loop','body','body'),e('body','loop'),e('loose','loose'),
+  ]
+  const original=plain({nodes,edges})
+  const layout=arrangeCanvasGraph(nodes,edges)
+  assert.equal(layout.size,nodes.length)
+  assert.equal(new Set([...layout.values()].map(({x,y})=>`${x}/${y}`)).size,nodes.length)
+  assert.equal(layout.get('main').x,layout.get('side').x)
+  assert.ok(layout.get('main').y+72<layout.get('side').y)
+  assert.equal(layout.get('side-next').y,layout.get('side').y)
+  assert.ok(layout.get('join').x>layout.get('side-next').x)
+  assert.ok(layout.get('after').x>layout.get('join').x)
+  assert.ok(layout.get('loop').y>layout.get('side').y)
+  assert.ok(layout.get('body').x>layout.get('loop').x)
+  assert.ok(layout.get('loose').y>layout.get('loop').y)
+  assert.deepEqual({nodes,edges},original)
 })
 test('全局变量改名跳过同名平面局部声明，但更新未遮蔽的分支读取',()=>{
   const raw=base(),fork=raw.nodes.find(n=>n.id==='p')

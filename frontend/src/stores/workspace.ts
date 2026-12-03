@@ -1,9 +1,9 @@
 import {defineStore} from 'pinia'
 import {reactive,ref} from 'vue'
-export const PANEL_TITLES:Record<string,string>={palette:'节点库',flow:'流程图',timeline:'时间轴',params:'参数',variables:'变量',logs:'日志'}
+export const PANEL_TITLES:Record<string,string>={palette:'节点库',flow:'流程图',timeline:'时间轴',params:'参数',variables:'变量',logs:'日志',ai:'AI 助手'}
 export type Area='left'|'center'|'right'|'bottom'|'float'
 export interface PanelState {id:string;area:Area;open:boolean;x:number;y:number;width:number;height:number}
-const defaults=():PanelState[]=>Object.keys(PANEL_TITLES).map((id,i)=>({id,area:({palette:'left',flow:'center',timeline:'bottom',params:'right',variables:'left',logs:'bottom'} as any)[id],open:['palette','flow','params'].includes(id),x:80+i*25,y:50+i*20,width:640,height:360}))
+const defaults=():PanelState[]=>Object.keys(PANEL_TITLES).map((id,i)=>({id,area:({palette:'left',flow:'center',timeline:'bottom',params:'right',variables:'left',logs:'bottom',ai:'right'} as any)[id],open:['palette','flow','params'].includes(id),x:80+i*25,y:50+i*20,width:640,height:360}))
 export const useWorkspaceStore=defineStore('workspace',()=>{
   let saved:any;try{saved=JSON.parse(localStorage.getItem('at.workspace.v2') || 'null')}catch{}
   const finite=(v:unknown,fallback:number,min:number,max:number)=>Number.isFinite(Number(v))?Math.max(min,Math.min(max,Number(v))):fallback

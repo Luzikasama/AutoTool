@@ -167,12 +167,14 @@ def _hold(sig: tuple, primitives, owner=None) -> bool:
         if ent:
             ent["owners"].add(owner)
             ent["roots"][owner] = _input_root.get() or owner
+            inputtrace.emit('input_shared', action='down', device=sig[0], key=sig[3], mode=sig[1], window=sig[2])
             return False
         _held[sig] = {"owners": {owner}, "roots": {owner: _input_root.get() or owner}, "up": up, "origin": inputtrace.location()}
         try:
             down()
             inputtrace.emit('down', device=sig[0], key=sig[3], mode=sig[1], window=sig[2])
-        except BaseException:
+        except BaseException as error:
+            inputtrace.emit('input_error', action='down', device=sig[0], key=sig[3], mode=sig[1], window=sig[2], error=str(error))
             # 后端可能在已发送 down 后才报错；补偿失败时保留登记供收尾重试。
             try:
                 up()
@@ -195,10 +197,12 @@ def _release(sig: tuple, primitives=None, strict: bool = False, *, owner=None, p
         ent = _held.get(sig)
         if ent:
             if owner not in ent["owners"]:
+                inputtrace.emit('input_shared', action='up_unowned', device=sig[0], key=sig[3], mode=sig[1], window=sig[2])
                 return False
             if len(ent["owners"]) > 1:
                 ent["owners"].remove(owner)
                 ent["roots"].pop(owner, None)
+                inputtrace.emit('input_shared', action='up', device=sig[0], key=sig[3], mode=sig[1], window=sig[2])
                 return False
             if position is None:
                 ent["up"]()
@@ -218,7 +222,7 @@ def _release(sig: tuple, primitives=None, strict: bool = False, *, owner=None, p
             up()
         else:
             up(position)
-        inputtrace.emit('up', device=sig[0], key=sig[3], mode=sig[1], window=sig[2])
+        inputtrace.emit('up', device=sig[0], key=sig[3], mode=sig[1], window=sig[2], unpaired=True)
         return True
 
 
@@ -255,6 +259,8 @@ def release_all(owner=None) -> int:
                 inputtrace.emit('up', origin=ent.get('origin'), device=sig[0], key=sig[3], mode=sig[1], window=sig[2], cleanup=True)
                 n += 1
             except Exception as e:
+                inputtrace.emit('input_error', origin=ent.get('origin'), action='cleanup', device=sig[0],
+                                key=sig[3], mode=sig[1], window=sig[2], error=str(e))
                 failures.append((sig, e))
         if failures:
             raise RuntimeError(f"有 {len(failures)} 个输入释放失败（已松开 {n} 个），保留登记以便重试") from failures[0][1]

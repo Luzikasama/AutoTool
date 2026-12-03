@@ -21,7 +21,7 @@ import type { WindowInfo } from '../types'
 
 export interface EngineHandlers {
   /** 引擎要求启动流程（全局快捷键 / 悬浮框按钮） */
-  onRunRequest?: () => void
+  onRunRequest?: (requestId: string) => void
   /** 拾取到屏幕坐标 */
   onPicked?: (x: number, y: number) => void
   /** 悬浮框改了循环轮数 */
@@ -141,7 +141,7 @@ export const useEngineStore = defineStore('engine', () => {
           else handlers.onRepeat?.(Number(msg.value) || 1)
         }
         else if (msg.type === 'picked') handlers.onPicked?.(msg.x, msg.y)
-        else if (msg.type === 'run_request') handlers.onRunRequest?.()
+        else if (msg.type === 'run_request' && typeof msg.request_id === 'string') handlers.onRunRequest?.(msg.request_id)
         else if (msg.type === 'recording') macroRecording.value = !!msg.recording
         else if (msg.type === 'recorded') handlers.onRecorded?.(msg.events || [])
         else if (msg.type === 'busy') busy.value = true

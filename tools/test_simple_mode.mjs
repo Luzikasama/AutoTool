@@ -43,6 +43,13 @@ test('简易连线同时连接成功/跳过通路，删除显示连线可找全�
   assert.equal(p.edges.length,1);assert.equal(p.edges[0].originalIds.length,2)
   assert.throws(()=>connectSimple(card.nodes,card.edges,{source:'n1',target:'next'}))
 })
+test('普通节点的已占用出口保留原连线，显式改接后可连到新目标',()=>{
+  const nodes=[n('start','keyboard'),n('old','delay'),n('new','delay')]
+  const edges=[{id:'original',source:'start',target:'old',sourceHandle:null}]
+  assert.throws(()=>connectSimple(nodes,edges,{source:'start',target:'new'}),/这个出口已经连接/)
+  assert.equal(edges[0].target,'old')
+  assert.equal(connectSimple(nodes,[],{source:'start',target:'new'})[0].target,'new')
+})
 test('点击、超时与单次开关的往返修改保持后继连线和内部一致',()=>{
   let card=createSimpleImage('n1',{x:0,y:0});card.nodes.push(n('next','delay'))
   card.edges=connectSimple(card.nodes,card.edges,{source:'n1',target:'next'})
